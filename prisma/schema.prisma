@@ -1,0 +1,137 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model LifeArea {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  color     String   @default("#6366f1")
+  icon      String   @default("target")
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+
+  goals Goal[]
+}
+
+model Goal {
+  id            String    @id @default(cuid())
+  lifeAreaId    String?
+  lifeArea      LifeArea? @relation(fields: [lifeAreaId], references: [id], onDelete: SetNull)
+  title         String
+  description   String    @default("")
+  why           String    @default("")
+  strategyNotes String    @default("")
+  startDate     DateTime
+  deadline      DateTime
+  // Allowed: 'AUTO_TASKS' | 'NUMERIC'
+  progressMode  String    @default("AUTO_TASKS")
+  currentValue  Float     @default(0)
+  targetValue   Float     @default(100)
+  unit          String    @default("")
+  // Allowed: 'ACTIVE' | 'PAUSED' | 'COMPLETED' | 'ARCHIVED'
+  status        String    @default("ACTIVE")
+  // Allowed: 'LOW' | 'MEDIUM' | 'HIGH'
+  priority      String    @default("MEDIUM")
+  completedAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  milestones Milestone[]
+  steps      ActionStep[]
+  habits     Habit[]
+  checkIns   CheckIn[]
+
+  @@index([status])
+  @@index([lifeAreaId])
+  @@index([deadline])
+}
+
+model Milestone {
+  id          String   @id @default(cuid())
+  goalId      String
+  goal        Goal     @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  title       String
+  targetDate  DateTime
+  isCompleted Boolean  @default(false)
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  steps ActionStep[]
+
+  @@index([goalId])
+  @@index([targetDate])
+}
+
+model ActionStep {
+  id          String     @id @default(cuid())
+  goalId      String
+  goal        Goal       @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  milestoneId String?
+  milestone   Milestone? @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
+  title       String
+  dueDate     DateTime?
+  isCompleted Boolean    @default(false)
+  completedAt DateTime?
+  // Allowed: 'LOW' | 'MEDIUM' | 'HIGH'
+  priority    String     @default("MEDIUM")
+  sortOrder   Int        @default(0)
+  createdAt   DateTime   @default(now())
+
+  @@index([goalId])
+  @@index([milestoneId])
+  @@index([isCompleted])
+}
+
+model Habit {
+  id            String     @id @default(cuid())
+  goalId        String
+  goal          Goal       @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  title         String
+  // Allowed: 'DAILY' | 'WEEKLY'
+  frequency     String     @default("DAILY")
+  targetPerWeek Int        @default(7)
+  isActive      Boolean    @default(true)
+  createdAt     DateTime   @default(now())
+
+  logs HabitLog[]
+
+  @@index([goalId])
+  @@index([isActive])
+}
+
+model HabitLog {
+  id        String   @id @default(cuid())
+  habitId   String
+  habit     Habit    @relation(fields: [habitId], references: [id], onDelete: Cascade)
+  // YYYY-MM-DD calendar date key
+  date      String
+  completed Boolean  @default(true)
+  note      String   @default("")
+  createdAt DateTime @default(now())
+
+  @@unique([habitId, date])
+  @@index([date])
+}
+
+model CheckIn {
+  id                 String   @id @default(cuid())
+  goalId             String
+  goal               Goal     @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  date               DateTime @default(now())
+  progressSnapshot   Float
+  // 1..5 scale
+  confidence         Int      @default(3)
+  wins               String   @default("")
+  blockers           String   @default("")
+  strategyAdjustment String   @default("")
+  createdAt          DateTime @default(now())
+
+  @@index([goalId])
+  @@index([date])
+}

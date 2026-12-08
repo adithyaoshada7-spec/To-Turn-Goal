@@ -1,0 +1,23 @@
+# Dependencies
+/node_modules
+
+# Next.js
+/.next/
+/out/
+next-env.d.ts
+*.tsbuildinfo
+
+# Local SQLite database & journals
+/prisma/*.db
+/prisma/*.db-journal
+/prisma/*.db-wal
+/prisma/*.db-shm
+
+# Environment
+.env
+.env*.local
+
+# Logs & OS files
+npm-debug.log*
+.DS_Store
+Thumbs.db

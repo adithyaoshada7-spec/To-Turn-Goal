@@ -1,0 +1,1179 @@
+"use client";
+
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
+import {
+  ArrowLeft,
+  Calendar,
+  Check,
+  CheckCircle2,
+  Circle,
+  Clock,
+  Edit3,
+  Flame,
+  Flag,
+  MessageSquarePlus,
+  Plus,
+  Save,
+  Trash2,
+} from "lucide-react";
+import { PacingBadge } from "@/components/PacingBadge";
+import { ProgressPaceBar } from "@/components/ProgressPaceBar";
+import { ConsistencyHeatmap } from "@/components/ConsistencyHeatmap";
+import { GoalFormModal } from "@/components/GoalFormModal";
+import {
+  addDaysToKey,
+  formatRelativeCountdown,
+  formatShortDate,
+  toDateKey,
+} from "@/lib/dates";
+import type {
+  GoalMetrics,
+  GoalStatus,
+  HabitFrequency,
+  HabitStats,
+  LifeAreaDTO,
+  Priority,
+  ProgressMode,
+} from "@/lib/types";
+
+interface StepItem {
+  id: string;
+  goalId: string;
+  milestoneId: string | null;
+  title: string;
+  dueDate: string | null;
+  isCompleted: boolean;
+  priority: Priority;
+}
+
+interface MilestoneItem {
+  id: string;
+  goalId: string;
+  title: string;
+  targetDate: string;
+  isCompleted: boolean;
+  steps: StepItem[];
+}
+
+interface HabitItem {
+  id: string;
+  goalId: string;
+  title: string;
+  frequency: HabitFrequency;
+  targetPerWeek: number;
+  isActive: boolean;
+  logs: { id: string; date: string; completed: boolean }[];
+  stats: HabitStats;
+}
+
+interface CheckInItem {
+  id: string;
+  date: string;
+  progressSnapshot: number;
+  confidence: number;
+  wins: string;
+  blockers: string;
+  strategyAdjustment: string;
+}
+
+interface GoalWorkspaceData {
+  id: string;
+  lifeAreaId: string | null;
+  lifeArea: LifeAreaDTO | null;
+  title: string;
+  description: string;
+  why: string;
+  strategyNotes: string;
+  startDate: string;
+  deadline: string;
+  progressMode: ProgressMode;
+  currentValue: number;
+  targetValue: number;
+  unit: string;
+  status: GoalStatus;
+  priority: Priority;
+  milestones: MilestoneItem[];
+  steps: StepItem[];
+  habits: HabitItem[];
+  checkIns: CheckInItem[];
+  metrics: GoalMetrics;
+}
+
+type WorkspaceTab = "plan" | "habits" | "strategy";
+
+export default function GoalWorkspacePage() {
+  const params = useParams<{ id: string }>();
+  const router = useRouter();
+  const goalId = params?.id;
+
+  const [goal, setGoal] = useState<GoalWorkspaceData | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
+  const [tab, setTab] = useState<WorkspaceTab>("plan");
+  const [editOpen, setEditOpen] = useState(false);
+
+  // Numeric quick editor
+  const [numericInput, setNumericInput] = useState("");
+
+  // Milestone form
+  const [milestoneTitle, setMilestoneTitle] = useState("");
+  const [milestoneDate, setMilestoneDate] = useState(addDaysToKey(toDateKey(), 30));
+
+  // Step form
+  const [stepTitle, setStepTitle] = useState("");
+  const [stepMilestoneId, setStepMilestoneId] = useState("");
+  const [stepDueDate, setStepDueDate] = useState("");
+  const [stepPriority, setStepPriority] = useState<Priority>("MEDIUM");
+
+  // Habit form
+  const [habitTitle, setHabitTitle] = useState("");
+  const [habitFrequency, setHabitFrequency] = useState<HabitFrequency>("DAILY");
+  const [habitTargetPerWeek, setHabitTargetPerWeek] = useState(3);
+
+  // Strategy Playbook
+  const [playbook, setPlaybook] = useState("");
+  const [savingPlaybook, setSavingPlaybook] = useState(false);
+  const [playbookSavedAt, setPlaybookSavedAt] = useState<string | null>(null);
+
+  // Check-in form
+  const [confidence, setConfidence] = useState(4);
+  const [wins, setWins] = useState("");
+  const [blockers, setBlockers] = useState("");
+  const [adjustment, setAdjustment] = useState("");
+  const [savingCheckIn, setSavingCheckIn] = useState(false);
+
+  const loadGoal = useCallback(async () => {
+    if (!goalId) return;
+    try {
+      const res = await fetch(`/api/goals/${goalId}`, { cache: "no-store" });
+      if (res.status === 404) {
+        setNotFound(true);
+        return;
+      }
+      if (res.ok) {
+        const data: GoalWorkspaceData = await res.json();
+        setGoal(data);
+        setNumericInput(String(data.currentValue));
+        setPlaybook(data.strategyNotes);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [goalId]);
+
+  useEffect(() => {
+    loadGoal();
+  }, [loadGoal]);
+
+  const last7Days = useMemo(() => {
+    const todayKey = toDateKey();
+    const list: { key: string; label: string }[] = [];
+    for (let i = -6; i <= 0; i++) {
+      const key = addDaysToKey(todayKey, i);
+      const d = new Date(`${key}T12:00:00`);
+      list.push({
+        key,
+        label: d.toLocaleDateString("en-US", { weekday: "short" }).slice(0, 2),
+      });
+    }
+    return list;
+  }, []);
+
+  const goalHeatmapCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    if (!goal) return counts;
+    for (const h of goal.habits) {
+      for (const l of h.logs) {
+        if (l.completed) {
+          counts[l.date] = (counts[l.date] ?? 0) + 1;
+        }
+      }
+    }
+    return counts;
+  }, [goal]);
+
+  const updateGoalField = async (patch: Record<string, unknown>) => {
+    if (!goal) return;
+    const res = await fetch(`/api/goals/${goal.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (res.ok) {
+      const updated = await res.json();
+      setGoal(updated);
+      setNumericInput(String(updated.currentValue));
+    }
+  };
+
+  const handleDeleteGoal = async () => {
+    if (!goal) return;
+    if (
+      !window.confirm(
+        `Permanently delete "${goal.title}" and all its milestones, steps, habits, and check-ins?`
+      )
+    ) {
+      return;
+    }
+    const res = await fetch(`/api/goals/${goal.id}`, { method: "DELETE" });
+    if (res.ok) {
+      router.push("/goals");
+    }
+  };
+
+  const handleAddMilestone = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!goal || !milestoneTitle.trim()) return;
+    const res = await fetch(`/api/goals/${goal.id}/milestones`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: milestoneTitle.trim(),
+        targetDate: milestoneDate,
+      }),
+    });
+    if (res.ok) {
+      setMilestoneTitle("");
+      loadGoal();
+    }
+  };
+
+  const toggleMilestone = async (m: MilestoneItem) => {
+    await fetch(`/api/milestones/${m.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isCompleted: !m.isCompleted }),
+    });
+    loadGoal();
+  };
+
+  const deleteMilestone = async (id: string) => {
+    await fetch(`/api/milestones/${id}`, { method: "DELETE" });
+    loadGoal();
+  };
+
+  const handleAddStep = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!goal || !stepTitle.trim()) return;
+    const res = await fetch(`/api/goals/${goal.id}/steps`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: stepTitle.trim(),
+        milestoneId: stepMilestoneId || null,
+        dueDate: stepDueDate || null,
+        priority: stepPriority,
+      }),
+    });
+    if (res.ok) {
+      setStepTitle("");
+      setStepDueDate("");
+      loadGoal();
+    }
+  };
+
+  const toggleStep = async (step: StepItem) => {
+    await fetch(`/api/steps/${step.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ isCompleted: !step.isCompleted }),
+    });
+    loadGoal();
+  };
+
+  const deleteStep = async (id: string) => {
+    await fetch(`/api/steps/${id}`, { method: "DELETE" });
+    loadGoal();
+  };
+
+  const handleAddHabit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!goal || !habitTitle.trim()) return;
+    const res = await fetch(`/api/goals/${goal.id}/habits`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: habitTitle.trim(),
+        frequency: habitFrequency,
+        targetPerWeek: habitFrequency === "DAILY" ? 7 : habitTargetPerWeek,
+      }),
+    });
+    if (res.ok) {
+      setHabitTitle("");
+      loadGoal();
+    }
+  };
+
+  const toggleHabitDate = async (
+    habit: HabitItem,
+    dateKey: string,
+    currentlyDone: boolean
+  ) => {
+    await fetch(`/api/habits/${habit.id}/log`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ date: dateKey, completed: !currentlyDone }),
+    });
+    loadGoal();
+  };
+
+  const deleteHabit = async (id: string) => {
+    await fetch(`/api/habits/${id}`, { method: "DELETE" });
+    loadGoal();
+  };
+
+  const handleSavePlaybook = async () => {
+    if (!goal) return;
+    setSavingPlaybook(true);
+    try {
+      await updateGoalField({ strategyNotes: playbook });
+      setPlaybookSavedAt(
+        new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+      );
+    } finally {
+      setSavingPlaybook(false);
+    }
+  };
+
+  const handleCreateCheckIn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!goal) return;
+    setSavingCheckIn(true);
+    try {
+      const res = await fetch(`/api/goals/${goal.id}/checkins`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          confidence,
+          wins: wins.trim(),
+          blockers: blockers.trim(),
+          strategyAdjustment: adjustment.trim(),
+        }),
+      });
+      if (res.ok) {
+        setWins("");
+        setBlockers("");
+        setAdjustment("");
+        loadGoal();
+      }
+    } finally {
+      setSavingCheckIn(false);
+    }
+  };
+
+  const deleteCheckIn = async (id: string) => {
+    await fetch(`/api/checkins/${id}`, { method: "DELETE" });
+    loadGoal();
+  };
+
+  if (loading) {
+    return (
+      <div className="space-y-4">
+        <div className="h-32 animate-pulse rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-[#111113]" />
+        <div className="h-64 animate-pulse rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-[#111113]" />
+      </div>
+    );
+  }
+
+  if (notFound || !goal) {
+    return (
+      <div className="rounded-xl border border-zinc-200 bg-white p-10 text-center dark:border-zinc-800 dark:bg-[#111113]">
+        <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+          Goal not found.
+        </p>
+        <Link
+          href="/goals"
+          className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" /> Back to All Goals
+        </Link>
+      </div>
+    );
+  }
+
+  const milestoneNameMap = new Map(goal.milestones.map((m) => [m.id, m.title]));
+
+  return (
+    <div className="space-y-6">
+      {/* Top Breadcrumb & Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+          <Link
+            href="/goals"
+            className="inline-flex items-center gap-1 hover:text-zinc-900 dark:hover:text-zinc-100"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Goals
+          </Link>
+          <span>/</span>
+          <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-300">
+            <span
+              className="h-2 w-2 rounded-full"
+              style={{ backgroundColor: goal.lifeArea?.color ?? "#71717a" }}
+            />
+            {goal.lifeArea?.name ?? "Uncategorized"}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={goal.status}
+            onChange={(e) => updateGoalField({ status: e.target.value })}
+            className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+          >
+            <option value="ACTIVE">Status: Active</option>
+            <option value="PAUSED">Status: Paused</option>
+            <option value="COMPLETED">Status: Completed</option>
+            <option value="ARCHIVED">Status: Archived</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={() => setEditOpen(true)}
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            <Edit3 className="h-3.5 w-3.5" />
+            Edit
+          </button>
+
+          <button
+            type="button"
+            onClick={handleDeleteGoal}
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:border-zinc-800 dark:bg-zinc-900 dark:text-rose-400"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Formula Header Card */}
+      <section className="rounded-2xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-[#111113]">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="max-w-2xl space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <PacingBadge status={goal.metrics.pacingStatus} />
+              <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+                {goal.priority} PRIORITY
+              </span>
+            </div>
+            <h1 className="text-2xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+              {goal.title}
+            </h1>
+            {goal.why && (
+              <p className="text-sm text-zinc-600 dark:text-zinc-400">
+                <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                  Why:
+                </span>{" "}
+                {goal.why}
+              </p>
+            )}
+          </div>
+
+          {goal.progressMode === "NUMERIC" ? (
+            <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3 dark:border-zinc-800 dark:bg-zinc-900/70">
+              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                Numeric Progress ({goal.unit || "units"})
+              </div>
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateGoalField({
+                      currentValue: Math.max(0, goal.currentValue - 1),
+                    })
+                  }
+                  className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800"
+                >
+                  -1
+                </button>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={numericInput}
+                  onChange={(e) => setNumericInput(e.target.value)}
+                  onBlur={() => {
+                    const val = Math.max(0, Number(numericInput) || 0);
+                    if (val !== goal.currentValue) {
+                      updateGoalField({ currentValue: val });
+                    }
+                  }}
+                  className="w-20 rounded-md border border-zinc-200 bg-white px-2 py-1 text-center text-sm font-semibold dark:border-zinc-700 dark:bg-zinc-800"
+                />
+                <span className="text-xs text-zinc-500">
+                  / {goal.targetValue} {goal.unit}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateGoalField({
+                      currentValue: goal.currentValue + 1,
+                    })
+                  }
+                  className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800"
+                >
+                  +1
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl border border-zinc-200 bg-zinc-50 px-4 py-3 text-right dark:border-zinc-800 dark:bg-zinc-900/70">
+              <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                Action Plan Completion
+              </div>
+              <div className="mt-0.5 text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+                {goal.metrics.stepsSummary.completed} /{" "}
+                {goal.metrics.stepsSummary.total} steps
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="mt-5">
+          <ProgressPaceBar
+            actualProgress={goal.metrics.actualProgress}
+            expectedProgress={goal.metrics.expectedProgress}
+            pacingStatus={goal.metrics.pacingStatus}
+            heightClass="h-2.5"
+          />
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 border-t border-zinc-100 pt-4 text-xs sm:grid-cols-3 dark:border-zinc-800/80">
+          <div className="flex items-center gap-2 text-zinc-600 dark:text-zinc-400">
+            <Calendar className="h-4 w-4 text-zinc-400" />
+            <span>
+              {formatShortDate(goal.startDate)} →{" "}
+              <strong className="text-zinc-900 dark:text-zinc-200">
+                {formatShortDate(goal.deadline)}
+              </strong>
+            </span>
+          </div>
+          <div className="flex items-center gap-2 text-zinc-600 dark:text-zinc-400">
+            <Clock className="h-4 w-4 text-zinc-400" />
+            <span>
+              {formatRelativeCountdown(
+                goal.metrics.daysRemaining,
+                goal.status === "COMPLETED"
+              )}{" "}
+              (Day {goal.metrics.elapsedDays} of {goal.metrics.totalDays})
+            </span>
+          </div>
+          <div className="flex items-center gap-2 text-zinc-600 sm:justify-end dark:text-zinc-400">
+            <Flag className="h-4 w-4 text-zinc-400" />
+            <span>
+              Required pace:{" "}
+              <strong className="text-zinc-900 dark:text-zinc-200">
+                {goal.metrics.requiredPaceLabel}
+              </strong>
+            </span>
+          </div>
+        </div>
+      </section>
+
+      {/* Workspace Tabs */}
+      <div className="flex gap-1 border-b border-zinc-200 dark:border-zinc-800">
+        {(
+          [
+            { key: "plan", label: `Plan (${goal.milestones.length} milestones · ${goal.steps.length} steps)` },
+            { key: "habits", label: `Habits & Consistency (${goal.habits.length})` },
+            { key: "strategy", label: `Strategy & Check-ins (${goal.checkIns.length})` },
+          ] as { key: WorkspaceTab; label: string }[]
+        ).map((item) => (
+          <button
+            key={item.key}
+            type="button"
+            onClick={() => setTab(item.key)}
+            className={`border-b-2 px-4 py-2.5 text-xs font-medium transition ${
+              tab === item.key
+                ? "border-zinc-900 text-zinc-900 dark:border-zinc-100 dark:text-zinc-100"
+                : "border-transparent text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {/* TAB 1: PLAN */}
+      {tab === "plan" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
+          {/* Milestones */}
+          <section className="space-y-4 rounded-xl border border-zinc-200 bg-white p-5 lg:col-span-2 dark:border-zinc-800 dark:bg-[#111113]">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Milestones
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Break your deadline into intermediate checkpoints.
+              </p>
+            </div>
+
+            <form onSubmit={handleAddMilestone} className="space-y-2">
+              <input
+                type="text"
+                value={milestoneTitle}
+                onChange={(e) => setMilestoneTitle(e.target.value)}
+                placeholder="New milestone..."
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="date"
+                  value={milestoneDate}
+                  onChange={(e) => setMilestoneDate(e.target.value)}
+                  className="flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add
+                </button>
+              </div>
+            </form>
+
+            {goal.milestones.length === 0 ? (
+              <p className="py-4 text-xs text-zinc-400">
+                No milestones yet. Add your first checkpoint above.
+              </p>
+            ) : (
+              <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                {goal.milestones.map((m) => {
+                  const doneSteps = m.steps.filter((s) => s.isCompleted).length;
+                  return (
+                    <li
+                      key={m.id}
+                      className="flex items-start justify-between gap-2 py-2.5 first:pt-0 last:pb-0"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => toggleMilestone(m)}
+                        className="flex min-w-0 flex-1 items-start gap-2 text-left"
+                      >
+                        {m.isCompleted ? (
+                          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+                        ) : (
+                          <Circle className="mt-0.5 h-4 w-4 shrink-0 text-zinc-300 dark:text-zinc-600" />
+                        )}
+                        <div className="min-w-0">
+                          <div
+                            className={`text-sm font-medium ${
+                              m.isCompleted
+                                ? "text-zinc-400 line-through"
+                                : "text-zinc-800 dark:text-zinc-200"
+                            }`}
+                          >
+                            {m.title}
+                          </div>
+                          <div className="text-[11px] text-zinc-400">
+                            Target: {formatShortDate(m.targetDate)}
+                            {m.steps.length > 0
+                              ? ` · ${doneSteps}/${m.steps.length} steps`
+                              : ""}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteMilestone(m.id)}
+                        className="rounded p-1 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500"
+                        title="Delete milestone"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          {/* Action Steps */}
+          <section className="space-y-4 rounded-xl border border-zinc-200 bg-white p-5 lg:col-span-3 dark:border-zinc-800 dark:bg-[#111113]">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Action Steps
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Concrete tasks that move this goal forward.
+              </p>
+            </div>
+
+            <form onSubmit={handleAddStep} className="space-y-2">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={stepTitle}
+                  onChange={(e) => setStepTitle(e.target.value)}
+                  placeholder="Add an action step..."
+                  className="flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Step
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <select
+                  value={stepMilestoneId}
+                  onChange={(e) => setStepMilestoneId(e.target.value)}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                >
+                  <option value="">No milestone</option>
+                  {goal.milestones.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.title}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="date"
+                  value={stepDueDate}
+                  onChange={(e) => setStepDueDate(e.target.value)}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                />
+                <select
+                  value={stepPriority}
+                  onChange={(e) => setStepPriority(e.target.value as Priority)}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                >
+                  <option value="HIGH">High Priority</option>
+                  <option value="MEDIUM">Medium Priority</option>
+                  <option value="LOW">Low Priority</option>
+                </select>
+              </div>
+            </form>
+
+            {goal.steps.length === 0 ? (
+              <p className="py-4 text-xs text-zinc-400">
+                No action steps yet. Add your next concrete step above.
+              </p>
+            ) : (
+              <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                {goal.steps.map((step) => (
+                  <li
+                    key={step.id}
+                    className="flex items-start justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleStep(step)}
+                      className="flex min-w-0 flex-1 items-start gap-2.5 text-left"
+                    >
+                      {step.isCompleted ? (
+                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+                      ) : (
+                        <Circle className="mt-0.5 h-4 w-4 shrink-0 text-zinc-300 hover:text-zinc-500 dark:text-zinc-600" />
+                      )}
+                      <div className="min-w-0">
+                        <div
+                          className={`text-sm ${
+                            step.isCompleted
+                              ? "text-zinc-400 line-through"
+                              : "text-zinc-800 dark:text-zinc-200"
+                          }`}
+                        >
+                          {step.title}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
+                          {step.milestoneId && milestoneNameMap.has(step.milestoneId) && (
+                            <span className="rounded bg-zinc-100 px-1.5 py-0.5 dark:bg-zinc-800">
+                              {milestoneNameMap.get(step.milestoneId)}
+                            </span>
+                          )}
+                          {step.dueDate && (
+                            <span>Due {formatShortDate(step.dueDate)}</span>
+                          )}
+                          {step.priority === "HIGH" && (
+                            <span className="font-medium text-amber-600 dark:text-amber-400">
+                              High
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => deleteStep(step.id)}
+                      className="rounded p-1 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500"
+                      title="Delete step"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB 2: HABITS & CONSISTENCY */}
+      {tab === "habits" && (
+        <div className="space-y-6">
+          <ConsistencyHeatmap
+            dateCounts={goalHeatmapCounts}
+            title={`Habit Consistency — ${goal.title}`}
+          />
+
+          <section className="space-y-4 rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-[#111113]">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Recurring Actions & Routines
+              </h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Add daily or weekly habits that keep you consistently moving toward this goal.
+              </p>
+            </div>
+
+            <form
+              onSubmit={handleAddHabit}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                value={habitTitle}
+                onChange={(e) => setHabitTitle(e.target.value)}
+                placeholder="e.g., Practice 30 min daily, Weekly portfolio review..."
+                className="min-w-[240px] flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900"
+              />
+              <select
+                value={habitFrequency}
+                onChange={(e) =>
+                  setHabitFrequency(e.target.value as HabitFrequency)
+                }
+                className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+              >
+                <option value="DAILY">Daily</option>
+                <option value="WEEKLY">Weekly Target</option>
+              </select>
+              {habitFrequency === "WEEKLY" && (
+                <select
+                  value={habitTargetPerWeek}
+                  onChange={(e) => setHabitTargetPerWeek(Number(e.target.value))}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                >
+                  {[1, 2, 3, 4, 5, 6].map((n) => (
+                    <option key={n} value={n}>
+                      {n}x / week
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="submit"
+                className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900"
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Habit
+              </button>
+            </form>
+
+            {goal.habits.length === 0 ? (
+              <p className="py-4 text-xs text-zinc-400">
+                No habits linked to this goal yet.
+              </p>
+            ) : (
+              <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+                {goal.habits.map((habit) => {
+                  const completedSet = new Set(
+                    habit.logs.filter((l) => l.completed).map((l) => l.date)
+                  );
+                  return (
+                    <div
+                      key={habit.id}
+                      className="flex flex-wrap items-center justify-between gap-4 py-3 first:pt-0 last:pb-0"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                          {habit.title}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-zinc-500 dark:text-zinc-400">
+                          <span>
+                            {habit.frequency === "DAILY"
+                              ? "Daily"
+                              : `${habit.stats.completionsThisWeek}/${habit.targetPerWeek} this week`}
+                          </span>
+                          <span className="inline-flex items-center gap-1 font-medium text-zinc-700 dark:text-zinc-300">
+                            <Flame className="h-3.5 w-3.5 text-amber-500" />
+                            Streak: {habit.stats.currentStreak}
+                            {habit.frequency === "WEEKLY" ? "w" : "d"} (best{" "}
+                            {habit.stats.longestStreak}
+                            {habit.frequency === "WEEKLY" ? "w" : "d"})
+                          </span>
+                          <span>30d: {habit.stats.consistency30d}%</span>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        {last7Days.map((d) => {
+                          const done = completedSet.has(d.key);
+                          return (
+                            <button
+                              key={d.key}
+                              type="button"
+                              onClick={() => toggleHabitDate(habit, d.key, done)}
+                              title={d.key}
+                              className={`flex h-8 w-8 flex-col items-center justify-center rounded-lg border text-[10px] font-medium transition ${
+                                done
+                                  ? "border-emerald-500 bg-emerald-500 text-white"
+                                  : "border-zinc-200 bg-zinc-50 text-zinc-500 hover:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400"
+                              }`}
+                            >
+                              <span>{d.label}</span>
+                              {done && <Check className="h-2.5 w-2.5" />}
+                            </button>
+                          );
+                        })}
+
+                        <button
+                          type="button"
+                          onClick={() => deleteHabit(habit.id)}
+                          className="ml-2 rounded p-1.5 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500"
+                          title="Delete habit"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB 3: STRATEGY & CHECK-INS */}
+      {tab === "strategy" && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
+          {/* Strategy Playbook */}
+          <section className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 lg:col-span-2 dark:border-zinc-800 dark:bg-[#111113]">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  Strategy Playbook
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Your living operating rules and key levers.
+                </p>
+              </div>
+              {playbookSavedAt && (
+                <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
+                  Saved {playbookSavedAt}
+                </span>
+              )}
+            </div>
+
+            <textarea
+              rows={12}
+              value={playbook}
+              onChange={(e) => setPlaybook(e.target.value)}
+              placeholder="Write your core strategy, non-negotiable rules, and adjustments..."
+              className="w-full rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-sm leading-relaxed text-zinc-800 outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+            />
+
+            <button
+              type="button"
+              onClick={handleSavePlaybook}
+              disabled={savingPlaybook}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {savingPlaybook ? "Saving..." : "Save Playbook"}
+            </button>
+          </section>
+
+          {/* Check-ins & Strategy Log */}
+          <section className="space-y-5 lg:col-span-3">
+            <form
+              onSubmit={handleCreateCheckIn}
+              className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-[#111113]"
+            >
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    Log a Strategy Check-in
+                  </h2>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Reflect on what worked, blockers, and how you are adapting your plan (snapshots {goal.metrics.actualProgress}%).
+                  </p>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                  Confidence in hitting deadline (1–5)
+                </label>
+                <div className="flex gap-2">
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setConfidence(n)}
+                      className={`h-8 w-9 rounded-lg border text-xs font-semibold transition ${
+                        confidence === n
+                          ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
+                          : "border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400"
+                      }`}
+                    >
+                      {n}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                    Wins / What worked
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={wins}
+                    onChange={(e) => setWins(e.target.value)}
+                    placeholder="Momentum, completed milestones..."
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 p-2.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                    Blockers / Friction
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={blockers}
+                    onChange={(e) => setBlockers(e.target.value)}
+                    placeholder="What slowed you down?"
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 p-2.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                  Strategy Adjustment (What changes next?)
+                </label>
+                <textarea
+                  rows={2}
+                  value={adjustment}
+                  onChange={(e) => setAdjustment(e.target.value)}
+                  placeholder="How are you tuning the plan?"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 p-2.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingCheckIn}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+              >
+                <MessageSquarePlus className="h-3.5 w-3.5" />
+                {savingCheckIn ? "Logging..." : "Save Check-in"}
+              </button>
+            </form>
+
+            {/* History Feed */}
+            <div className="space-y-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Strategy Evolution Log
+              </h3>
+              {goal.checkIns.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-300 bg-white p-6 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-[#111113]">
+                  No check-ins yet. Log your first reflection above to track how your strategy evolves over time.
+                </div>
+              ) : (
+                goal.checkIns.map((ci) => (
+                  <div
+                    key={ci.id}
+                    className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-[#111113]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                          {formatShortDate(ci.date)}
+                        </span>
+                        <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                          Progress: {ci.progressSnapshot}%
+                        </span>
+                        <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+                          Confidence: {ci.confidence}/5
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => deleteCheckIn(ci.id)}
+                        className="rounded p-1 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500"
+                        title="Delete check-in"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="mt-3 space-y-2 text-xs leading-relaxed">
+                      {ci.wins && (
+                        <div>
+                          <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                            Wins:{" "}
+                          </span>
+                          <span className="text-zinc-700 dark:text-zinc-300">
+                            {ci.wins}
+                          </span>
+                        </div>
+                      )}
+                      {ci.blockers && (
+                        <div>
+                          <span className="font-semibold text-amber-600 dark:text-amber-400">
+                            Blockers:{" "}
+                          </span>
+                          <span className="text-zinc-700 dark:text-zinc-300">
+                            {ci.blockers}
+                          </span>
+                        </div>
+                      )}
+                      {ci.strategyAdjustment && (
+                        <div>
+                          <span className="font-semibold text-indigo-600 dark:text-indigo-400">
+                            Adjustment:{" "}
+                          </span>
+                          <span className="text-zinc-700 dark:text-zinc-300">
+                            {ci.strategyAdjustment}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      <GoalFormModal
+        open={editOpen}
+        onClose={() => setEditOpen(false)}
+        onSaved={() => loadGoal()}
+        initialGoal={{
+          id: goal.id,
+          lifeAreaId: goal.lifeAreaId,
+          title: goal.title,
+          description: goal.description,
+          why: goal.why,
+          strategyNotes: goal.strategyNotes,
+          startDate: goal.startDate,
+          deadline: goal.deadline,
+          progressMode: goal.progressMode,
+          currentValue: goal.currentValue,
+          targetValue: goal.targetValue,
+          unit: goal.unit,
+          priority: goal.priority,
+        }}
+      />
+    </div>
+  );
+}

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
@@ -13,6 +13,7 @@ import {
   Edit3,
   Flame,
   Flag,
+  Loader2,
   MessageSquarePlus,
   Plus,
   Save,
@@ -30,6 +31,13 @@ import {
   formatShortDate,
   toDateKey,
 } from "@/lib/dates";
+import { computeGoalMetrics } from "@/lib/strategy";
+import { computeHabitStats } from "@/lib/habits";
+import {
+  getCache,
+  invalidateRelatedCaches,
+  setCache,
+} from "@/lib/client-cache";
 import type {
   GoalMetrics,
   GoalStatus,
@@ -56,7 +64,7 @@ interface MilestoneItem {
   title: string;
   targetDate: string;
   isCompleted: boolean;
-  steps: StepItem[];
+  steps?: StepItem[];
 }
 
 interface HabitItem {
@@ -96,6 +104,7 @@ interface GoalWorkspaceData {
   unit: string;
   status: GoalStatus;
   priority: Priority;
+  todayKey?: string;
   milestones: MilestoneItem[];
   steps: StepItem[];
   habits: HabitItem[];
@@ -105,14 +114,31 @@ interface GoalWorkspaceData {
 
 type WorkspaceTab = "plan" | "habits" | "strategy";
 
+function recomputeGoal(next: GoalWorkspaceData): GoalWorkspaceData {
+  const refToday = next.todayKey || toDateKey();
+  return {
+    ...next,
+    metrics: computeGoalMetrics(next, refToday),
+    habits: next.habits.map((h) => ({
+      ...h,
+      stats: computeHabitStats(h.logs, h.frequency, h.targetPerWeek, refToday),
+    })),
+  };
+}
+
 export default function GoalWorkspacePage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
   const { toast } = useToast();
   const goalId = params?.id;
+  const cacheKey = goalId ? `goal:${goalId}` : "";
 
-  const [goal, setGoal] = useState<GoalWorkspaceData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [goal, setGoal] = useState<GoalWorkspaceData | null>(() =>
+    cacheKey ? getCache<GoalWorkspaceData>(cacheKey) ?? null : null
+  );
+  const [loading, setLoading] = useState(() =>
+    cacheKey ? !getCache<GoalWorkspaceData>(cacheKey) : true
+  );
   const [notFound, setNotFound] = useState(false);
   const [tab, setTab] = useState<WorkspaceTab>("plan");
   const [editOpen, setEditOpen] = useState(false);
@@ -120,7 +146,10 @@ export default function GoalWorkspacePage() {
   const [deletingGoal, setDeletingGoal] = useState(false);
 
   // Numeric quick editor
-  const [numericInput, setNumericInput] = useState("");
+  const [numericInput, setNumericInput] = useState(() =>
+    goal ? String(goal.currentValue) : ""
+  );
+  const numericDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Milestone form
   const [milestoneTitle, setMilestoneTitle] = useState("");
@@ -138,7 +167,7 @@ export default function GoalWorkspacePage() {
   const [habitTargetPerWeek, setHabitTargetPerWeek] = useState(3);
 
   // Strategy Playbook
-  const [playbook, setPlaybook] = useState("");
+  const [playbook, setPlaybook] = useState(() => goal?.strategyNotes ?? "");
   const [savingPlaybook, setSavingPlaybook] = useState(false);
   const [playbookSavedAt, setPlaybookSavedAt] = useState<string | null>(null);
 
@@ -149,8 +178,30 @@ export default function GoalWorkspacePage() {
   const [adjustment, setAdjustment] = useState("");
   const [savingCheckIn, setSavingCheckIn] = useState(false);
 
+  const commitGoalState = useCallback(
+    (updater: (prev: GoalWorkspaceData) => GoalWorkspaceData, invalidateOthers = true) => {
+      setGoal((prev) => {
+        if (!prev) return prev;
+        const next = recomputeGoal(updater(prev));
+        if (cacheKey) setCache(cacheKey, next);
+        return next;
+      });
+      if (invalidateOthers) {
+        invalidateRelatedCaches("dashboard", "goals", "timeline", "habits");
+      }
+    },
+    [cacheKey]
+  );
+
   const loadGoal = useCallback(async () => {
     if (!goalId) return;
+    const cached = getCache<GoalWorkspaceData>(`goal:${goalId}`);
+    if (cached) {
+      setGoal(cached);
+      setNumericInput(String(cached.currentValue));
+      setPlaybook(cached.strategyNotes);
+      setLoading(false);
+    }
     try {
       const res = await fetch(`/api/goals/${goalId}`, { cache: "no-store" });
       if (res.status === 404) {
@@ -160,6 +211,7 @@ export default function GoalWorkspacePage() {
       if (res.ok) {
         const data: GoalWorkspaceData = await res.json();
         setGoal(data);
+        setCache(`goal:${goalId}`, data);
         setNumericInput(String(data.currentValue));
         setPlaybook(data.strategyNotes);
       }
@@ -170,13 +222,17 @@ export default function GoalWorkspacePage() {
 
   useEffect(() => {
     loadGoal();
+    return () => {
+      if (numericDebounceRef.current) clearTimeout(numericDebounceRef.current);
+    };
   }, [loadGoal]);
 
+  const activeTodayKey = goal?.todayKey || toDateKey();
+
   const last7Days = useMemo(() => {
-    const todayKey = toDateKey();
     const list: { key: string; label: string }[] = [];
     for (let i = -6; i <= 0; i++) {
-      const key = addDaysToKey(todayKey, i);
+      const key = addDaysToKey(activeTodayKey, i);
       const d = new Date(`${key}T12:00:00`);
       list.push({
         key,
@@ -184,7 +240,7 @@ export default function GoalWorkspacePage() {
       });
     }
     return list;
-  }, []);
+  }, [activeTodayKey]);
 
   const goalHeatmapCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -204,6 +260,14 @@ export default function GoalWorkspacePage() {
     successTitle?: string
   ) => {
     if (!goal) return;
+    const prevSnapshot = goal;
+
+    // Instant optimistic update for local fields
+    commitGoalState((curr) => ({
+      ...curr,
+      ...(patch as Partial<GoalWorkspaceData>),
+    }));
+
     try {
       const res = await fetch(`/api/goals/${goal.id}`, {
         method: "PATCH",
@@ -211,19 +275,52 @@ export default function GoalWorkspacePage() {
         body: JSON.stringify(patch),
       });
       if (!res.ok) throw new Error("Failed");
-      const updated = await res.json();
+      const updated: GoalWorkspaceData = await res.json();
       setGoal(updated);
+      if (cacheKey) setCache(cacheKey, updated);
       setNumericInput(String(updated.currentValue));
       if (successTitle) {
         toast({ title: successTitle, variant: "success" });
       }
     } catch {
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
+      setNumericInput(String(prevSnapshot.currentValue));
       toast({
         title: "Could not update goal",
-        description: "Please try again.",
+        description: "Reverted change. Please try again.",
         variant: "error",
       });
     }
+  };
+
+  const handleNumericChangeInstant = (nextVal: number) => {
+    if (!goal) return;
+    const clamped = Math.max(0, nextVal);
+    setNumericInput(String(clamped));
+    commitGoalState((curr) => ({ ...curr, currentValue: clamped }));
+
+    if (numericDebounceRef.current) clearTimeout(numericDebounceRef.current);
+    const targetGoalId = goal.id;
+    numericDebounceRef.current = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/goals/${targetGoalId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ currentValue: clamped }),
+        });
+        if (!res.ok) throw new Error("Failed");
+        const updated: GoalWorkspaceData = await res.json();
+        setGoal(updated);
+        if (cacheKey) setCache(cacheKey, updated);
+      } catch {
+        toast({
+          title: "Could not save numeric progress",
+          description: "Please retry.",
+          variant: "error",
+        });
+      }
+    }, 350);
   };
 
   const handleConfirmDeleteGoal = async () => {
@@ -234,6 +331,7 @@ export default function GoalWorkspacePage() {
     try {
       const res = await fetch(`/api/goals/${deletedId}`, { method: "DELETE" });
       if (!res.ok) throw new Error("Failed");
+      invalidateRelatedCaches("dashboard", "goals", "timeline", "habits", "settings-overview", `goal:${deletedId}`);
       setConfirmDeleteOpen(false);
       router.push("/goals");
       toast({
@@ -248,6 +346,7 @@ export default function GoalWorkspacePage() {
               method: "POST",
             });
             if (restoreRes.ok) {
+              invalidateRelatedCaches("dashboard", "goals", "timeline", "habits", "settings-overview", `goal:${deletedId}`);
               toast({ title: "Goal restored", variant: "success" });
               window.dispatchEvent(new CustomEvent("goal-data-changed"));
               router.push(`/goals/${deletedId}`);
@@ -270,32 +369,61 @@ export default function GoalWorkspacePage() {
   const handleAddMilestone = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!goal || !milestoneTitle.trim()) return;
-    const res = await fetch(`/api/goals/${goal.id}/milestones`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: milestoneTitle.trim(),
-        targetDate: milestoneDate,
-      }),
-    });
-    if (res.ok) {
-      setMilestoneTitle("");
-      loadGoal();
-    } else {
+    const title = milestoneTitle.trim();
+    const targetDate = milestoneDate;
+    const tempId = `temp-ms-${Date.now()}`;
+    const prevSnapshot = goal;
+
+    setMilestoneTitle("");
+    commitGoalState((curr) => ({
+      ...curr,
+      milestones: [
+        ...curr.milestones,
+        {
+          id: tempId,
+          goalId: curr.id,
+          title,
+          targetDate,
+          isCompleted: false,
+        },
+      ].sort((a, b) => a.targetDate.localeCompare(b.targetDate)),
+    }));
+
+    try {
+      const res = await fetch(`/api/goals/${goal.id}/milestones`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, targetDate }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      const created: MilestoneItem = await res.json();
+      commitGoalState(
+        (curr) => ({
+          ...curr,
+          milestones: curr.milestones.map((m) => (m.id === tempId ? created : m)),
+        }),
+        false
+      );
+    } catch {
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
+      setMilestoneTitle(title);
       toast({ title: "Could not add milestone", variant: "error" });
     }
   };
 
   const toggleMilestone = async (m: MilestoneItem) => {
-    if (!goal) return;
-    const prev = goal;
+    if (!goal || m.id.startsWith("temp-")) return;
+    const prevSnapshot = goal;
     const nextVal = !m.isCompleted;
-    setGoal({
-      ...goal,
-      milestones: goal.milestones.map((item) =>
+
+    commitGoalState((curr) => ({
+      ...curr,
+      milestones: curr.milestones.map((item) =>
         item.id === m.id ? { ...item, isCompleted: nextVal } : item
       ),
-    });
+    }));
+
     try {
       const res = await fetch(`/api/milestones/${m.id}`, {
         method: "PATCH",
@@ -303,50 +431,99 @@ export default function GoalWorkspacePage() {
         body: JSON.stringify({ isCompleted: nextVal }),
       });
       if (!res.ok) throw new Error("Failed");
-      loadGoal();
     } catch {
-      setGoal(prev);
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
       toast({ title: "Could not update milestone", variant: "error" });
     }
   };
 
   const deleteMilestone = async (id: string) => {
-    const res = await fetch(`/api/milestones/${id}`, { method: "DELETE" });
-    if (res.ok) loadGoal();
+    if (!goal || id.startsWith("temp-")) return;
+    const prevSnapshot = goal;
+
+    commitGoalState((curr) => ({
+      ...curr,
+      milestones: curr.milestones.filter((m) => m.id !== id),
+      steps: curr.steps.map((s) =>
+        s.milestoneId === id ? { ...s, milestoneId: null } : s
+      ),
+    }));
+
+    try {
+      const res = await fetch(`/api/milestones/${id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Failed");
+    } catch {
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
+      toast({ title: "Could not delete milestone", variant: "error" });
+    }
   };
 
   const handleAddStep = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!goal || !stepTitle.trim()) return;
-    const res = await fetch(`/api/goals/${goal.id}/steps`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: stepTitle.trim(),
-        milestoneId: stepMilestoneId || null,
-        dueDate: stepDueDate || null,
-        priority: stepPriority,
-      }),
-    });
-    if (res.ok) {
-      setStepTitle("");
-      setStepDueDate("");
-      loadGoal();
-    } else {
+    const title = stepTitle.trim();
+    const milestoneId = stepMilestoneId || null;
+    const dueDate = stepDueDate || null;
+    const priority = stepPriority;
+    const tempId = `temp-step-${Date.now()}`;
+    const prevSnapshot = goal;
+
+    setStepTitle("");
+    setStepDueDate("");
+
+    commitGoalState((curr) => ({
+      ...curr,
+      steps: [
+        ...curr.steps,
+        {
+          id: tempId,
+          goalId: curr.id,
+          milestoneId,
+          title,
+          dueDate,
+          isCompleted: false,
+          priority,
+        },
+      ],
+    }));
+
+    try {
+      const res = await fetch(`/api/goals/${goal.id}/steps`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, milestoneId, dueDate, priority }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      const created: StepItem = await res.json();
+      commitGoalState(
+        (curr) => ({
+          ...curr,
+          steps: curr.steps.map((s) => (s.id === tempId ? created : s)),
+        }),
+        false
+      );
+    } catch {
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
+      setStepTitle(title);
       toast({ title: "Could not add action step", variant: "error" });
     }
   };
 
   const toggleStep = async (step: StepItem) => {
-    if (!goal) return;
-    const prev = goal;
+    if (!goal || step.id.startsWith("temp-")) return;
+    const prevSnapshot = goal;
     const nextVal = !step.isCompleted;
-    setGoal({
-      ...goal,
-      steps: goal.steps.map((s) =>
+
+    commitGoalState((curr) => ({
+      ...curr,
+      steps: curr.steps.map((s) =>
         s.id === step.id ? { ...s, isCompleted: nextVal } : s
       ),
-    });
+    }));
+
     try {
       const res = await fetch(`/api/steps/${step.id}`, {
         method: "PATCH",
@@ -354,35 +531,86 @@ export default function GoalWorkspacePage() {
         body: JSON.stringify({ isCompleted: nextVal }),
       });
       if (!res.ok) throw new Error("Failed");
-      loadGoal();
     } catch {
-      setGoal(prev);
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
       toast({ title: "Could not update step", variant: "error" });
     }
   };
 
   const deleteStep = async (id: string) => {
-    const res = await fetch(`/api/steps/${id}`, { method: "DELETE" });
-    if (res.ok) loadGoal();
+    if (!goal || id.startsWith("temp-")) return;
+    const prevSnapshot = goal;
+
+    commitGoalState((curr) => ({
+      ...curr,
+      steps: curr.steps.filter((s) => s.id !== id),
+    }));
+
+    try {
+      const res = await fetch(`/api/steps/${id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Failed");
+    } catch {
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
+      toast({ title: "Could not delete step", variant: "error" });
+    }
   };
 
   const handleAddHabit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!goal || !habitTitle.trim()) return;
-    const res = await fetch(`/api/goals/${goal.id}/habits`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        title: habitTitle.trim(),
-        frequency: habitFrequency,
-        targetPerWeek: habitFrequency === "DAILY" ? 7 : habitTargetPerWeek,
-      }),
-    });
-    if (res.ok) {
-      setHabitTitle("");
+    const title = habitTitle.trim();
+    const frequency = habitFrequency;
+    const targetPerWeek = frequency === "DAILY" ? 7 : habitTargetPerWeek;
+    const tempId = `temp-habit-${Date.now()}`;
+    const prevSnapshot = goal;
+
+    setHabitTitle("");
+    commitGoalState((curr) => ({
+      ...curr,
+      habits: [
+        ...curr.habits,
+        {
+          id: tempId,
+          goalId: curr.id,
+          title,
+          frequency,
+          targetPerWeek,
+          isActive: true,
+          logs: [],
+          stats: {
+            currentStreak: 0,
+            longestStreak: 0,
+            completedToday: false,
+            completionsThisWeek: 0,
+            totalCompletions: 0,
+            consistency30d: 0,
+          },
+        },
+      ],
+    }));
+
+    try {
+      const res = await fetch(`/api/goals/${goal.id}/habits`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, frequency, targetPerWeek }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      const created: HabitItem = await res.json();
+      commitGoalState(
+        (curr) => ({
+          ...curr,
+          habits: curr.habits.map((h) => (h.id === tempId ? created : h)),
+        }),
+        false
+      );
       toast({ title: "Habit added", variant: "success" });
-      loadGoal();
-    } else {
+    } catch {
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
+      setHabitTitle(title);
       toast({ title: "Could not add habit", variant: "error" });
     }
   };
@@ -392,12 +620,13 @@ export default function GoalWorkspacePage() {
     dateKey: string,
     currentlyDone: boolean
   ) => {
-    if (!goal) return;
-    const prev = goal;
+    if (!goal || habit.id.startsWith("temp-")) return;
+    const prevSnapshot = goal;
     const nextVal = !currentlyDone;
-    setGoal({
-      ...goal,
-      habits: goal.habits.map((h) => {
+
+    commitGoalState((curr) => ({
+      ...curr,
+      habits: curr.habits.map((h) => {
         if (h.id !== habit.id) return h;
         const filtered = h.logs.filter((l) => l.date !== dateKey);
         return {
@@ -405,7 +634,8 @@ export default function GoalWorkspacePage() {
           logs: [...filtered, { id: `opt-${dateKey}`, date: dateKey, completed: nextVal }],
         };
       }),
-    });
+    }));
+
     try {
       const res = await fetch(`/api/habits/${habit.id}/log`, {
         method: "POST",
@@ -413,16 +643,30 @@ export default function GoalWorkspacePage() {
         body: JSON.stringify({ date: dateKey, completed: nextVal }),
       });
       if (!res.ok) throw new Error("Failed");
-      loadGoal();
     } catch {
-      setGoal(prev);
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
       toast({ title: "Could not update habit log", variant: "error" });
     }
   };
 
   const deleteHabit = async (id: string) => {
-    const res = await fetch(`/api/habits/${id}`, { method: "DELETE" });
-    if (res.ok) loadGoal();
+    if (!goal || id.startsWith("temp-")) return;
+    const prevSnapshot = goal;
+
+    commitGoalState((curr) => ({
+      ...curr,
+      habits: curr.habits.filter((h) => h.id !== id),
+    }));
+
+    try {
+      const res = await fetch(`/api/habits/${id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Failed");
+    } catch {
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
+      toast({ title: "Could not delete habit", variant: "error" });
+    }
   };
 
   const handleSavePlaybook = async () => {
@@ -457,11 +701,15 @@ export default function GoalWorkspacePage() {
         }),
       });
       if (res.ok) {
+        const created: CheckInItem = await res.json();
         setWins("");
         setBlockers("");
         setAdjustment("");
+        commitGoalState((curr) => ({
+          ...curr,
+          checkIns: [created, ...curr.checkIns],
+        }));
         toast({ title: "Check-in logged", variant: "success" });
-        loadGoal();
       } else {
         toast({ title: "Could not save check-in", variant: "error" });
       }
@@ -471,8 +719,22 @@ export default function GoalWorkspacePage() {
   };
 
   const deleteCheckIn = async (id: string) => {
-    await fetch(`/api/checkins/${id}`, { method: "DELETE" });
-    loadGoal();
+    if (!goal) return;
+    const prevSnapshot = goal;
+
+    commitGoalState((curr) => ({
+      ...curr,
+      checkIns: curr.checkIns.filter((c) => c.id !== id),
+    }));
+
+    try {
+      const res = await fetch(`/api/checkins/${id}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Failed");
+    } catch {
+      setGoal(prevSnapshot);
+      if (cacheKey) setCache(cacheKey, prevSnapshot);
+      toast({ title: "Could not delete check-in", variant: "error" });
+    }
   };
 
   if (loading) {
@@ -593,9 +855,7 @@ export default function GoalWorkspacePage() {
                 <button
                   type="button"
                   onClick={() =>
-                    updateGoalField({
-                      currentValue: Math.max(0, goal.currentValue - 1),
-                    })
+                    handleNumericChangeInstant(goal.currentValue - 1)
                   }
                   className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800"
                 >
@@ -610,7 +870,7 @@ export default function GoalWorkspacePage() {
                   onBlur={() => {
                     const val = Math.max(0, Number(numericInput) || 0);
                     if (val !== goal.currentValue) {
-                      updateGoalField({ currentValue: val });
+                      handleNumericChangeInstant(val);
                     }
                   }}
                   className="w-20 rounded-md border border-zinc-200 bg-white px-2 py-1 text-center text-sm font-semibold dark:border-zinc-700 dark:bg-zinc-800"
@@ -621,9 +881,7 @@ export default function GoalWorkspacePage() {
                 <button
                   type="button"
                   onClick={() =>
-                    updateGoalField({
-                      currentValue: goal.currentValue + 1,
-                    })
+                    handleNumericChangeInstant(goal.currentValue + 1)
                   }
                   className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800"
                 >
@@ -686,7 +944,7 @@ export default function GoalWorkspacePage() {
       </section>
 
       {/* Workspace Tabs */}
-      <div className="flex gap-1 border-b border-zinc-200 dark:border-zinc-800">
+      <div className="flex gap-1 overflow-x-auto border-b border-zinc-200 dark:border-zinc-800">
         {(
           [
             { key: "plan", label: `Plan (${goal.milestones.length} milestones · ${goal.steps.length} steps)` },
@@ -698,7 +956,7 @@ export default function GoalWorkspacePage() {
             key={item.key}
             type="button"
             onClick={() => setTab(item.key)}
-            className={`border-b-2 px-4 py-2.5 text-xs font-medium transition ${
+            className={`shrink-0 border-b-2 px-4 py-2.5 text-xs font-medium transition ${
               tab === item.key
                 ? "border-zinc-900 text-zinc-900 dark:border-zinc-100 dark:text-zinc-100"
                 : "border-transparent text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
@@ -754,7 +1012,9 @@ export default function GoalWorkspacePage() {
             ) : (
               <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
                 {goal.milestones.map((m) => {
-                  const doneSteps = m.steps.filter((s) => s.isCompleted).length;
+                  const linkedSteps = goal.steps.filter((s) => s.milestoneId === m.id);
+                  const doneSteps = linkedSteps.filter((s) => s.isCompleted).length;
+                  const isTemp = m.id.startsWith("temp-");
                   return (
                     <li
                       key={m.id}
@@ -762,8 +1022,9 @@ export default function GoalWorkspacePage() {
                     >
                       <button
                         type="button"
+                        disabled={isTemp}
                         onClick={() => toggleMilestone(m)}
-                        className="flex min-w-0 flex-1 items-start gap-2 text-left"
+                        className="flex min-w-0 flex-1 items-start gap-2 text-left disabled:opacity-60"
                       >
                         {m.isCompleted ? (
                           <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
@@ -782,16 +1043,17 @@ export default function GoalWorkspacePage() {
                           </div>
                           <div className="text-[11px] text-zinc-400">
                             Target: {formatShortDate(m.targetDate)}
-                            {m.steps.length > 0
-                              ? ` · ${doneSteps}/${m.steps.length} steps`
+                            {linkedSteps.length > 0
+                              ? ` · ${doneSteps}/${linkedSteps.length} steps`
                               : ""}
                           </div>
                         </div>
                       </button>
                       <button
                         type="button"
+                        disabled={isTemp}
                         onClick={() => deleteMilestone(m.id)}
-                        className="rounded p-1 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500"
+                        className="rounded p-1 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-40"
                         title="Delete milestone"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -867,59 +1129,64 @@ export default function GoalWorkspacePage() {
               </p>
             ) : (
               <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                {goal.steps.map((step) => (
-                  <li
-                    key={step.id}
-                    className="flex items-start justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleStep(step)}
-                      className="flex min-w-0 flex-1 items-start gap-2.5 text-left"
+                {goal.steps.map((step) => {
+                  const isTemp = step.id.startsWith("temp-");
+                  return (
+                    <li
+                      key={step.id}
+                      className="flex items-start justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
                     >
-                      {step.isCompleted ? (
-                        <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
-                      ) : (
-                        <Circle className="mt-0.5 h-4 w-4 shrink-0 text-zinc-300 hover:text-zinc-500 dark:text-zinc-600" />
-                      )}
-                      <div className="min-w-0">
-                        <div
-                          className={`text-sm ${
-                            step.isCompleted
-                              ? "text-zinc-400 line-through"
-                              : "text-zinc-800 dark:text-zinc-200"
-                          }`}
-                        >
-                          {step.title}
+                      <button
+                        type="button"
+                        disabled={isTemp}
+                        onClick={() => toggleStep(step)}
+                        className="flex min-w-0 flex-1 items-start gap-2.5 text-left disabled:opacity-60"
+                      >
+                        {step.isCompleted ? (
+                          <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+                        ) : (
+                          <Circle className="mt-0.5 h-4 w-4 shrink-0 text-zinc-300 hover:text-zinc-500 dark:text-zinc-600" />
+                        )}
+                        <div className="min-w-0">
+                          <div
+                            className={`text-sm ${
+                              step.isCompleted
+                                ? "text-zinc-400 line-through"
+                                : "text-zinc-800 dark:text-zinc-200"
+                            }`}
+                          >
+                            {step.title}
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
+                            {step.milestoneId && milestoneNameMap.has(step.milestoneId) && (
+                              <span className="rounded bg-zinc-100 px-1.5 py-0.5 dark:bg-zinc-800">
+                                {milestoneNameMap.get(step.milestoneId)}
+                              </span>
+                            )}
+                            {step.dueDate && (
+                              <span>Due {formatShortDate(step.dueDate)}</span>
+                            )}
+                            {step.priority === "HIGH" && (
+                              <span className="font-medium text-amber-600 dark:text-amber-400">
+                                High
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
-                          {step.milestoneId && milestoneNameMap.has(step.milestoneId) && (
-                            <span className="rounded bg-zinc-100 px-1.5 py-0.5 dark:bg-zinc-800">
-                              {milestoneNameMap.get(step.milestoneId)}
-                            </span>
-                          )}
-                          {step.dueDate && (
-                            <span>Due {formatShortDate(step.dueDate)}</span>
-                          )}
-                          {step.priority === "HIGH" && (
-                            <span className="font-medium text-amber-600 dark:text-amber-400">
-                              High
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => deleteStep(step.id)}
-                      className="rounded p-1 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500"
-                      title="Delete step"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </li>
-                ))}
+                      <button
+                        type="button"
+                        disabled={isTemp}
+                        onClick={() => deleteStep(step.id)}
+                        className="rounded p-1 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-40"
+                        title="Delete step"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </section>
@@ -996,6 +1263,7 @@ export default function GoalWorkspacePage() {
                   const completedSet = new Set(
                     habit.logs.filter((l) => l.completed).map((l) => l.date)
                   );
+                  const isTemp = habit.id.startsWith("temp-");
                   return (
                     <div
                       key={habit.id}
@@ -1029,9 +1297,10 @@ export default function GoalWorkspacePage() {
                             <button
                               key={d.key}
                               type="button"
+                              disabled={isTemp}
                               onClick={() => toggleHabitDate(habit, d.key, done)}
                               title={d.key}
-                              className={`flex h-8 w-8 flex-col items-center justify-center rounded-lg border text-[10px] font-medium transition ${
+                              className={`flex h-8 w-8 flex-col items-center justify-center rounded-lg border text-[10px] font-medium transition disabled:opacity-50 ${
                                 done
                                   ? "border-emerald-500 bg-emerald-500 text-white"
                                   : "border-zinc-200 bg-zinc-50 text-zinc-500 hover:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400"
@@ -1045,8 +1314,9 @@ export default function GoalWorkspacePage() {
 
                         <button
                           type="button"
+                          disabled={isTemp}
                           onClick={() => deleteHabit(habit.id)}
-                          className="ml-2 rounded p-1.5 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500"
+                          className="ml-2 rounded p-1.5 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-40"
                           title="Delete habit"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -1096,7 +1366,11 @@ export default function GoalWorkspacePage() {
               disabled={savingPlaybook}
               className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
             >
-              <Save className="h-3.5 w-3.5" />
+              {savingPlaybook ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
               {savingPlaybook ? "Saving..." : "Save Playbook"}
             </button>
           </section>
@@ -1185,7 +1459,11 @@ export default function GoalWorkspacePage() {
                 disabled={savingCheckIn}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
               >
-                <MessageSquarePlus className="h-3.5 w-3.5" />
+                {savingCheckIn ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <MessageSquarePlus className="h-3.5 w-3.5" />
+                )}
                 {savingCheckIn ? "Logging..." : "Save Check-in"}
               </button>
             </form>

@@ -33,6 +33,14 @@ export function handleApiError(error: unknown) {
   ) {
     return jsonError("Record not found", 404);
   }
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code: string }).code === "P2003"
+  ) {
+    return jsonError("Referenced parent record not found", 404);
+  }
   console.error("API Error:", error);
   return jsonError("Internal server error", 500);
 }

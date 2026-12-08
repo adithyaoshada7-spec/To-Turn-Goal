@@ -9,9 +9,6 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const existing = await prisma.actionStep.findUnique({ where: { id } });
-    if (!existing) return jsonError("Step not found", 404);
-
     const body = await req.json();
     const parsed = updateStepSchema.parse(body);
 
@@ -27,21 +24,19 @@ export async function PATCH(
       }
     }
 
-    let completedAt = existing.completedAt;
-    if (parsed.isCompleted === true && !existing.isCompleted) {
-      completedAt = new Date();
-    } else if (parsed.isCompleted === false) {
-      completedAt = null;
-    }
-
     const updated = await prisma.actionStep.update({
       where: { id },
       data: {
-        ...(parsed.milestoneId !== undefined ? { milestoneId: parsed.milestoneId || null } : {}),
+        ...(parsed.milestoneId !== undefined
+          ? { milestoneId: parsed.milestoneId || null }
+          : {}),
         ...(parsed.title !== undefined ? { title: parsed.title } : {}),
         ...(dueDate !== undefined ? { dueDate } : {}),
         ...(parsed.isCompleted !== undefined
-          ? { isCompleted: parsed.isCompleted, completedAt }
+          ? {
+              isCompleted: parsed.isCompleted,
+              completedAt: parsed.isCompleted ? new Date() : null,
+            }
           : {}),
         ...(parsed.priority !== undefined ? { priority: parsed.priority } : {}),
         ...(parsed.sortOrder !== undefined ? { sortOrder: parsed.sortOrder } : {}),

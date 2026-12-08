@@ -10,6 +10,7 @@ import {
   Circle,
   Clock,
   Flame,
+  Loader2,
   Plus,
   RotateCcw,
   Sparkles,
@@ -20,6 +21,13 @@ import { ProgressPaceBar } from "@/components/ProgressPaceBar";
 import { GoalFormModal } from "@/components/GoalFormModal";
 import { useToast } from "@/components/ToastProvider";
 import { formatRelativeCountdown, formatShortDate } from "@/lib/dates";
+import { computeGoalMetrics } from "@/lib/strategy";
+import { computeHabitStats } from "@/lib/habits";
+import {
+  getCache,
+  invalidateRelatedCaches,
+  setCache,
+} from "@/lib/client-cache";
 import type { GoalMetrics, HabitStats, LifeAreaDTO } from "@/lib/types";
 
 interface DashboardGoal {
@@ -35,6 +43,8 @@ interface DashboardGoal {
   status: string;
   priority: string;
   lifeArea: LifeAreaDTO | null;
+  steps?: { id: string; isCompleted: boolean }[];
+  milestones?: { id: string; isCompleted: boolean }[];
   metrics: GoalMetrics;
   _count: { habits: number; checkIns: number };
 }
@@ -45,6 +55,7 @@ interface DashboardHabit {
   frequency: string;
   targetPerWeek: number;
   goal: { id: string; title: string; lifeArea: LifeAreaDTO | null };
+  logs?: { date: string; completed: boolean }[];
   stats: HabitStats;
 }
 
@@ -78,21 +89,31 @@ interface DashboardData {
 
 export default function DashboardPage() {
   const { toast } = useToast();
-  const [data, setData] = useState<DashboardData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<DashboardData | null>(
+    () => getCache<DashboardData>("dashboard") ?? null
+  );
+  const [loading, setLoading] = useState(() => !getCache<DashboardData>("dashboard"));
   const [loadError, setLoadError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [seedingSample, setSeedingSample] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     setLoadError(null);
+    const cached = getCache<DashboardData>("dashboard");
+    if (cached) {
+      setData(cached);
+      setLoading(false);
+    }
     try {
       const res = await fetch("/api/dashboard", { cache: "no-store" });
       if (!res.ok) throw new Error("Failed to load dashboard");
-      const json = await res.json();
+      const json: DashboardData = await res.json();
       setData(json);
+      setCache("dashboard", json);
     } catch {
-      setLoadError("Could not load dashboard data. Please check your connection.");
+      if (!cached) {
+        setLoadError("Could not load dashboard data. Please check your connection.");
+      }
     } finally {
       setLoading(false);
     }
@@ -110,32 +131,32 @@ export default function DashboardPage() {
     const prev = data;
     const nextCompleted = !habit.stats.completedToday;
 
-    // Optimistic UI update
-    setData({
+    const updatedHabits = data.todayHabits.map((h) => {
+      if (h.id !== habit.id) return h;
+      const baseLogs = (h.logs ?? []).filter((l) => l.date !== data.todayKey);
+      const nextLogs = [...baseLogs, { date: data.todayKey, completed: nextCompleted }];
+      const nextStats = h.logs
+        ? computeHabitStats(nextLogs, h.frequency, h.targetPerWeek, data.todayKey)
+        : {
+            ...h.stats,
+            completedToday: nextCompleted,
+            currentStreak: Math.max(0, h.stats.currentStreak + (nextCompleted ? 1 : -1)),
+          };
+      return { ...h, logs: nextLogs, stats: nextStats };
+    });
+
+    const nextData: DashboardData = {
       ...data,
       summary: {
         ...data.summary,
-        habitsDoneToday: Math.max(
-          0,
-          data.summary.habitsDoneToday + (nextCompleted ? 1 : -1)
-        ),
+        habitsDoneToday: updatedHabits.filter((h) => h.stats.completedToday).length,
       },
-      todayHabits: data.todayHabits.map((h) =>
-        h.id === habit.id
-          ? {
-              ...h,
-              stats: {
-                ...h.stats,
-                completedToday: nextCompleted,
-                currentStreak: Math.max(
-                  0,
-                  h.stats.currentStreak + (nextCompleted ? 1 : -1)
-                ),
-              },
-            }
-          : h
-      ),
-    });
+      todayHabits: updatedHabits,
+    };
+
+    setData(nextData);
+    setCache("dashboard", nextData);
+    invalidateRelatedCaches("habits", `goal:${habit.goal.id}`);
 
     try {
       const res = await fetch(`/api/habits/${habit.id}/log`, {
@@ -147,9 +168,9 @@ export default function DashboardPage() {
         }),
       });
       if (!res.ok) throw new Error("Failed");
-      loadDashboard();
     } catch {
       setData(prev);
+      setCache("dashboard", prev);
       toast({
         title: "Could not update habit",
         description: "Reverted change. Please try again.",
@@ -163,13 +184,44 @@ export default function DashboardPage() {
     const prev = data;
     const nextCompleted = !step.isCompleted;
 
-    // Optimistic UI update
-    setData({
+    const updatedGoals = data.goals.map((g) => {
+      if (g.id !== step.goal.id || !g.steps) return g;
+      const nextSteps = g.steps.map((s) =>
+        s.id === step.id ? { ...s, isCompleted: nextCompleted } : s
+      );
+      const nextGoal = { ...g, steps: nextSteps };
+      return {
+        ...nextGoal,
+        metrics: computeGoalMetrics(nextGoal, data.todayKey),
+      };
+    });
+
+    const onTrackCount = updatedGoals.filter(
+      (g) => g.metrics.pacingStatus === "AHEAD" || g.metrics.pacingStatus === "ON_TRACK"
+    ).length;
+    const attentionCount = updatedGoals.filter(
+      (g) =>
+        g.metrics.pacingStatus === "AT_RISK" ||
+        g.metrics.pacingStatus === "BEHIND" ||
+        g.metrics.pacingStatus === "OVERDUE"
+    ).length;
+
+    const nextData: DashboardData = {
       ...data,
+      summary: {
+        ...data.summary,
+        onTrackCount,
+        attentionCount,
+      },
+      goals: updatedGoals,
       focusSteps: data.focusSteps.map((s) =>
         s.id === step.id ? { ...s, isCompleted: nextCompleted } : s
       ),
-    });
+    };
+
+    setData(nextData);
+    setCache("dashboard", nextData);
+    invalidateRelatedCaches("goals", `goal:${step.goal.id}`);
 
     try {
       const res = await fetch(`/api/steps/${step.id}`, {
@@ -178,9 +230,9 @@ export default function DashboardPage() {
         body: JSON.stringify({ isCompleted: nextCompleted }),
       });
       if (!res.ok) throw new Error("Failed");
-      loadDashboard();
     } catch {
       setData(prev);
+      setCache("dashboard", prev);
       toast({
         title: "Could not update action step",
         description: "Reverted change. Please try again.",
@@ -194,6 +246,7 @@ export default function DashboardPage() {
     try {
       const res = await fetch("/api/sample", { method: "POST" });
       if (!res.ok) throw new Error("Failed");
+      invalidateRelatedCaches("dashboard", "goals", "timeline", "habits");
       toast({
         title: "Example goal loaded",
         description: "Explore the pacing, milestones, habits, and check-ins.",
@@ -293,7 +346,11 @@ export default function DashboardPage() {
               disabled={seedingSample}
               className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-4 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
             >
-              <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+              {seedingSample ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 text-indigo-500" />
+              )}
               {seedingSample ? "Creating Example..." : "Load Example Goal"}
             </button>
           </div>

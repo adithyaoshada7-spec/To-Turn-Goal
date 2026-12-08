@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { X } from "lucide-react";
+import { Loader2, X } from "lucide-react";
 import { addDaysToKey, formatInputDate, toDateKey } from "@/lib/dates";
+import { getCache, invalidateRelatedCaches, setCache } from "@/lib/client-cache";
 import { useToast } from "@/components/ToastProvider";
 import type { LifeAreaDTO, Priority, ProgressMode } from "@/lib/types";
 
@@ -36,7 +37,7 @@ export function GoalFormModal({
   initialGoal,
 }: GoalFormModalProps) {
   const { toast } = useToast();
-  const [areas, setAreas] = useState<LifeAreaDTO[]>([]);
+  const [areas, setAreas] = useState<LifeAreaDTO[]>(() => getCache<LifeAreaDTO[]>("areas") ?? []);
   const [lifeAreaId, setLifeAreaId] = useState<string>("");
   const [title, setTitle] = useState("");
   const [why, setWhy] = useState("");
@@ -54,11 +55,19 @@ export function GoalFormModal({
 
   useEffect(() => {
     if (!open) return;
+    const cached = getCache<LifeAreaDTO[]>("areas");
+    if (cached) {
+      setAreas(cached);
+      if (!initialGoal && cached.length > 0) {
+        setLifeAreaId((prev) => prev || cached[0].id);
+      }
+    }
     fetch("/api/areas")
       .then((r) => r.json())
       .then((data: LifeAreaDTO[]) => {
         if (Array.isArray(data)) {
           setAreas(data);
+          setCache("areas", data);
           if (!initialGoal && data.length > 0) {
             setLifeAreaId((prev) => prev || data[0].id);
           }
@@ -148,6 +157,7 @@ export function GoalFormModal({
         return;
       }
 
+      invalidateRelatedCaches("dashboard", "goals", "timeline", `goal:${data.id}`);
       toast({
         title: initialGoal ? "Goal updated" : "Goal created",
         description: data.title,
@@ -164,7 +174,7 @@ export function GoalFormModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
-      <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-[#111113]">
+      <div className="animate-modal-in max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-[#111113]">
         <div className="mb-5 flex items-center justify-between">
           <div>
             <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
@@ -383,8 +393,9 @@ export function GoalFormModal({
             <button
               type="submit"
               disabled={saving}
-              className="rounded-lg bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
             >
+              {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {saving
                 ? "Saving..."
                 : initialGoal

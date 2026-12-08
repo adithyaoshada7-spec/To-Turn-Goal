@@ -7,6 +7,7 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  Loader2,
   Monitor,
   Moon,
   Plus,
@@ -19,6 +20,7 @@ import { useTheme, type ThemeMode } from "@/components/ThemeProvider";
 import { useToast } from "@/components/ToastProvider";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { formatShortDate } from "@/lib/dates";
+import { getCache, invalidateRelatedCaches, setCache } from "@/lib/client-cache";
 import type { LifeAreaDTO } from "@/lib/types";
 
 const COLOR_SWATCHES = [
@@ -54,6 +56,13 @@ interface TrashedGoal {
   lifeArea: LifeAreaDTO | null;
 }
 
+interface SettingsOverviewCache {
+  timezone: string;
+  todayKey: string;
+  areas: LifeAreaDTO[];
+  trashedGoals: TrashedGoal[];
+}
+
 type ConfirmActionState =
   | { type: "delete-area"; area: LifeAreaDTO }
   | { type: "import-backup"; payload: unknown; fileName: string }
@@ -63,11 +72,14 @@ type ConfirmActionState =
 export default function SettingsPage() {
   const { theme, setTheme } = useTheme();
   const { toast } = useToast();
+  const initialCache = getCache<SettingsOverviewCache>("settings-overview");
 
-  const [areas, setAreas] = useState<LifeAreaDTO[]>([]);
-  const [trashedGoals, setTrashedGoals] = useState<TrashedGoal[]>([]);
-  const [timezone, setTimezone] = useState("Asia/Colombo");
-  const [todayKey, setTodayKey] = useState("");
+  const [areas, setAreas] = useState<LifeAreaDTO[]>(() => initialCache?.areas ?? []);
+  const [trashedGoals, setTrashedGoals] = useState<TrashedGoal[]>(
+    () => initialCache?.trashedGoals ?? []
+  );
+  const [timezone, setTimezone] = useState(() => initialCache?.timezone ?? "Asia/Colombo");
+  const [todayKey, setTodayKey] = useState(() => initialCache?.todayKey ?? "");
   const [savingTimezone, setSavingTimezone] = useState(false);
 
   const [newAreaName, setNewAreaName] = useState("");
@@ -77,19 +89,41 @@ export default function SettingsPage() {
   const [confirmLoading, setConfirmLoading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const syncOverviewCache = useCallback(
+    (patch: Partial<SettingsOverviewCache>) => {
+      const curr = getCache<SettingsOverviewCache>("settings-overview") ?? {
+        timezone,
+        todayKey,
+        areas,
+        trashedGoals,
+      };
+      setCache("settings-overview", { ...curr, ...patch });
+    },
+    [timezone, todayKey, areas, trashedGoals]
+  );
+
   const loadAll = useCallback(async () => {
-    const [aRes, sRes, tRes] = await Promise.all([
-      fetch("/api/areas", { cache: "no-store" }),
-      fetch("/api/settings", { cache: "no-store" }),
-      fetch("/api/goals?trash=true", { cache: "no-store" }),
-    ]);
-    if (aRes.ok) setAreas(await aRes.json());
-    if (sRes.ok) {
-      const s = await sRes.json();
-      if (s.timezone) setTimezone(s.timezone);
-      if (s.todayKey) setTodayKey(s.todayKey);
+    const cached = getCache<SettingsOverviewCache>("settings-overview");
+    if (cached) {
+      setAreas(cached.areas);
+      setTrashedGoals(cached.trashedGoals);
+      setTimezone(cached.timezone);
+      setTodayKey(cached.todayKey);
     }
-    if (tRes.ok) setTrashedGoals(await tRes.json());
+    try {
+      const res = await fetch("/api/settings/overview", { cache: "no-store" });
+      if (res.ok) {
+        const data: SettingsOverviewCache = await res.json();
+        setAreas(data.areas);
+        setTrashedGoals(data.trashedGoals);
+        setTimezone(data.timezone);
+        setTodayKey(data.todayKey);
+        setCache("settings-overview", data);
+        setCache("areas", data.areas);
+      }
+    } catch {
+      // keep cached view
+    }
   }, []);
 
   useEffect(() => {
@@ -115,6 +149,8 @@ export default function SettingsPage() {
       }
       setTimezone(data.timezone);
       setTodayKey(data.todayKey);
+      syncOverviewCache({ timezone: data.timezone, todayKey: data.todayKey });
+      invalidateRelatedCaches("dashboard", "goals", "timeline", "habits");
       toast({
         title: "Timezone updated",
         description: `${data.timezone} (Today: ${data.todayKey})`,
@@ -136,50 +172,95 @@ export default function SettingsPage() {
 
   const handleAddArea = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newAreaName.trim()) return;
-    const res = await fetch("/api/areas", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: newAreaName.trim(),
-        color: newAreaColor,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
+    const name = newAreaName.trim();
+    if (!name) return;
+    const tempId = `temp-area-${Date.now()}`;
+    const prevAreas = areas;
+
+    const optimisticArea: LifeAreaDTO = {
+      id: tempId,
+      name,
+      color: newAreaColor,
+      icon: "target",
+      sortOrder: areas.length,
+      goalCount: 0,
+    };
+
+    const nextAreas = [...areas, optimisticArea];
+    setNewAreaName("");
+    setAreas(nextAreas);
+    syncOverviewCache({ areas: nextAreas });
+
+    try {
+      const res = await fetch("/api/areas", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, color: newAreaColor }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Could not create Life Area");
+      }
+      const finalized = nextAreas.map((a) =>
+        a.id === tempId ? { ...data, goalCount: 0 } : a
+      );
+      setAreas(finalized);
+      syncOverviewCache({ areas: finalized });
+      setCache("areas", finalized);
+      toast({ title: `Added Life Area "${data.name}"`, variant: "success" });
+    } catch (err) {
+      setAreas(prevAreas);
+      syncOverviewCache({ areas: prevAreas });
+      setNewAreaName(name);
       toast({
         title: "Could not create Life Area",
-        description: data.error,
+        description: err instanceof Error ? err.message : undefined,
         variant: "error",
       });
-      return;
     }
-    setNewAreaName("");
-    toast({ title: `Added Life Area "${data.name}"`, variant: "success" });
-    loadAll();
   };
 
   const handleRenameArea = async (area: LifeAreaDTO, name: string) => {
     const trimmed = name.trim();
-    if (!trimmed || trimmed === area.name) return;
+    if (!trimmed || trimmed === area.name || area.id.startsWith("temp-")) return;
+    const prevAreas = areas;
+    const nextAreas = areas.map((a) =>
+      a.id === area.id ? { ...a, name: trimmed } : a
+    );
+    setAreas(nextAreas);
+    syncOverviewCache({ areas: nextAreas });
+    setCache("areas", nextAreas);
+
     const res = await fetch(`/api/areas/${area.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: trimmed }),
     });
     if (res.ok) {
+      invalidateRelatedCaches("dashboard", "goals", "timeline");
       toast({ title: "Life Area renamed", variant: "success" });
-      loadAll();
+    } else {
+      setAreas(prevAreas);
+      syncOverviewCache({ areas: prevAreas });
+      toast({ title: "Could not rename Life Area", variant: "error" });
     }
   };
 
   const handleRecolorArea = async (area: LifeAreaDTO, color: string) => {
+    if (area.id.startsWith("temp-")) return;
+    const nextAreas = areas.map((a) => (a.id === area.id ? { ...a, color } : a));
+    setAreas(nextAreas);
+    syncOverviewCache({ areas: nextAreas });
+    setCache("areas", nextAreas);
+
     const res = await fetch(`/api/areas/${area.id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ color }),
     });
-    if (res.ok) loadAll();
+    if (res.ok) {
+      invalidateRelatedCaches("dashboard", "goals", "timeline");
+    }
   };
 
   const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -205,18 +286,25 @@ export default function SettingsPage() {
   };
 
   const handleRestoreTrashedGoal = async (goal: TrashedGoal) => {
+    const prevTrashed = trashedGoals;
+    const nextTrashed = trashedGoals.filter((g) => g.id !== goal.id);
+    setTrashedGoals(nextTrashed);
+    syncOverviewCache({ trashedGoals: nextTrashed });
+
     const res = await fetch(`/api/goals/${goal.id}/restore`, {
       method: "POST",
     });
     if (res.ok) {
+      invalidateRelatedCaches("dashboard", "goals", "timeline", "habits", `goal:${goal.id}`);
       toast({
         title: "Goal restored",
         description: goal.title,
         variant: "success",
       });
-      loadAll();
       window.dispatchEvent(new CustomEvent("goal-data-changed"));
     } else {
+      setTrashedGoals(prevTrashed);
+      syncOverviewCache({ trashedGoals: prevTrashed });
       toast({ title: "Could not restore goal", variant: "error" });
     }
   };
@@ -226,15 +314,26 @@ export default function SettingsPage() {
     setConfirmLoading(true);
     try {
       if (confirmState.type === "delete-area") {
-        const res = await fetch(`/api/areas/${confirmState.area.id}`, {
+        const target = confirmState.area;
+        const prevAreas = areas;
+        const nextAreas = areas.filter((a) => a.id !== target.id);
+        setAreas(nextAreas);
+        syncOverviewCache({ areas: nextAreas });
+        setCache("areas", nextAreas);
+
+        const res = await fetch(`/api/areas/${target.id}`, {
           method: "DELETE",
         });
         if (res.ok) {
+          invalidateRelatedCaches("dashboard", "goals", "timeline");
           toast({
-            title: `Deleted "${confirmState.area.name}"`,
+            title: `Deleted "${target.name}"`,
             variant: "info",
           });
-          loadAll();
+        } else {
+          setAreas(prevAreas);
+          syncOverviewCache({ areas: prevAreas });
+          toast({ title: "Could not delete Life Area", variant: "error" });
         }
       } else if (confirmState.type === "import-backup") {
         setImporting(true);
@@ -251,27 +350,36 @@ export default function SettingsPage() {
             variant: "error",
           });
         } else {
+          invalidateRelatedCaches();
           toast({
             title: "Backup restored",
             description: `${data.counts.goals} goals, ${data.counts.steps} steps, ${data.counts.habits} habits`,
             variant: "success",
           });
-          loadAll();
+          await loadAll();
           window.dispatchEvent(new CustomEvent("goal-data-changed"));
         }
         setImporting(false);
       } else if (confirmState.type === "permanent-delete-goal") {
-        const res = await fetch(
-          `/api/goals/${confirmState.goal.id}?permanent=true`,
-          { method: "DELETE" }
-        );
+        const target = confirmState.goal;
+        const prevTrashed = trashedGoals;
+        const nextTrashed = trashedGoals.filter((g) => g.id !== target.id);
+        setTrashedGoals(nextTrashed);
+        syncOverviewCache({ trashedGoals: nextTrashed });
+
+        const res = await fetch(`/api/goals/${target.id}?permanent=true`, {
+          method: "DELETE",
+        });
         if (res.ok) {
           toast({
             title: "Permanently deleted goal",
-            description: confirmState.goal.title,
+            description: target.title,
             variant: "info",
           });
-          loadAll();
+        } else {
+          setTrashedGoals(prevTrashed);
+          syncOverviewCache({ trashedGoals: prevTrashed });
+          toast({ title: "Could not delete goal", variant: "error" });
         }
       }
     } finally {
@@ -406,8 +514,9 @@ export default function SettingsPage() {
               type="button"
               onClick={() => handleSaveTimezone(timezone)}
               disabled={savingTimezone}
-              className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
             >
+              {savingTimezone && <Loader2 className="h-3 w-3 animate-spin" />}
               {savingTimezone ? "Saving..." : "Save"}
             </button>
           </div>
@@ -457,40 +566,46 @@ export default function SettingsPage() {
         </form>
 
         <div className="mt-4 divide-y divide-zinc-100 dark:divide-zinc-800/80">
-          {areas.map((area) => (
-            <div
-              key={area.id}
-              className="flex flex-wrap items-center justify-between gap-3 py-2.5"
-            >
-              <div className="flex items-center gap-3">
-                <input
-                  type="color"
-                  value={area.color}
-                  onChange={(e) => handleRecolorArea(area, e.target.value)}
-                  className="h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
-                  title="Change color"
-                />
-                <input
-                  type="text"
-                  defaultValue={area.name}
-                  onBlur={(e) => handleRenameArea(area, e.target.value)}
-                  className="rounded border border-transparent bg-transparent px-1.5 py-0.5 text-sm font-medium text-zinc-900 hover:border-zinc-200 focus:border-zinc-400 focus:bg-white focus:outline-none dark:text-zinc-100 dark:hover:border-zinc-800 dark:focus:bg-zinc-900"
-                />
-                <span className="text-xs text-zinc-400">
-                  {area.goalCount ?? 0} goal{area.goalCount === 1 ? "" : "s"}
-                </span>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setConfirmState({ type: "delete-area", area })}
-                className="rounded-md p-1.5 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
-                title="Delete Life Area"
+          {areas.map((area) => {
+            const isTemp = area.id.startsWith("temp-");
+            return (
+              <div
+                key={area.id}
+                className="flex flex-wrap items-center justify-between gap-3 py-2.5"
               >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          ))}
+                <div className="flex items-center gap-3">
+                  <input
+                    type="color"
+                    disabled={isTemp}
+                    value={area.color}
+                    onChange={(e) => handleRecolorArea(area, e.target.value)}
+                    className="h-6 w-6 cursor-pointer rounded border-0 bg-transparent p-0"
+                    title="Change color"
+                  />
+                  <input
+                    type="text"
+                    disabled={isTemp}
+                    defaultValue={area.name}
+                    onBlur={(e) => handleRenameArea(area, e.target.value)}
+                    className="rounded border border-transparent bg-transparent px-1.5 py-0.5 text-sm font-medium text-zinc-900 hover:border-zinc-200 focus:border-zinc-400 focus:bg-white focus:outline-none dark:text-zinc-100 dark:hover:border-zinc-800 dark:focus:bg-zinc-900"
+                  />
+                  <span className="text-xs text-zinc-400">
+                    {area.goalCount ?? 0} goal{area.goalCount === 1 ? "" : "s"}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isTemp}
+                  onClick={() => setConfirmState({ type: "delete-area", area })}
+                  className="rounded-md p-1.5 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-600 disabled:opacity-40 dark:hover:text-rose-400"
+                  title="Delete Life Area"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            );
+          })}
         </div>
       </section>
 
@@ -550,7 +665,11 @@ export default function SettingsPage() {
             disabled={importing}
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
           >
-            <Upload className="h-3.5 w-3.5" />
+            {importing ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
             {importing ? "Restoring..." : "Import / Restore (.json)"}
           </button>
         </div>

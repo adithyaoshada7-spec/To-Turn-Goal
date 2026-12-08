@@ -43,7 +43,7 @@ export function ConfirmModal({
       role="dialog"
       aria-modal="true"
     >
-      <div className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-[#111113]">
+      <div className="animate-modal-in w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-[#111113]">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-start gap-3">
             {variant === "danger" && (

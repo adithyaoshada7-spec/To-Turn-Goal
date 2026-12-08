@@ -16,6 +16,7 @@ import {
   Target,
 } from "lucide-react";
 import { useTheme } from "@/components/ThemeProvider";
+import { getCache, setCache } from "@/lib/client-cache";
 import type { GoalMetrics, LifeAreaDTO } from "@/lib/types";
 
 interface PaletteGoal {
@@ -50,7 +51,7 @@ export function CommandPalette({
   const router = useRouter();
   const { resolvedTheme, setTheme } = useTheme();
   const [query, setQuery] = useState("");
-  const [goals, setGoals] = useState<PaletteGoal[]>([]);
+  const [goals, setGoals] = useState<PaletteGoal[]>(() => getCache<PaletteGoal[]>("goals") ?? []);
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -58,12 +59,17 @@ export function CommandPalette({
     if (!open) return;
     setQuery("");
     setActiveIndex(0);
+    const cached = getCache<PaletteGoal[]>("goals");
+    if (cached) setGoals(cached);
     setTimeout(() => inputRef.current?.focus(), 10);
 
     fetch("/api/goals", { cache: "no-store" })
       .then((r) => (r.ok ? r.json() : []))
       .then((data) => {
-        if (Array.isArray(data)) setGoals(data);
+        if (Array.isArray(data)) {
+          setGoals(data);
+          setCache("goals", data);
+        }
       })
       .catch(() => {});
   }, [open]);
@@ -224,7 +230,7 @@ export function CommandPalette({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-[#111113]"
+        className="animate-modal-in w-full max-w-lg overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-[#111113]"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={handleKeyDown}
       >

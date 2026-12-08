@@ -7,6 +7,7 @@ import { PacingBadge } from "@/components/PacingBadge";
 import { ProgressPaceBar } from "@/components/ProgressPaceBar";
 import { GoalFormModal } from "@/components/GoalFormModal";
 import { formatRelativeCountdown, formatShortDate } from "@/lib/dates";
+import { getCache, setCache } from "@/lib/client-cache";
 import type { GoalMetrics, GoalStatus, LifeAreaDTO } from "@/lib/types";
 
 interface GoalListItem {
@@ -35,24 +36,39 @@ const STATUS_TABS: { value: string; label: string }[] = [
 ];
 
 export default function GoalsPage() {
-  const [goals, setGoals] = useState<GoalListItem[]>([]);
-  const [areas, setAreas] = useState<LifeAreaDTO[]>([]);
+  const [goals, setGoals] = useState<GoalListItem[]>(() => getCache<GoalListItem[]>("goals") ?? []);
+  const [areas, setAreas] = useState<LifeAreaDTO[]>(() => getCache<LifeAreaDTO[]>("areas") ?? []);
   const [statusFilter, setStatusFilter] = useState("ACTIVE");
   const [areaFilter, setAreaFilter] = useState("ALL");
   const [pacingFilter, setPacingFilter] = useState("ALL");
   const [search, setSearch] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !getCache<GoalListItem[]>("goals"));
   const [createOpen, setCreateOpen] = useState(false);
 
   const loadData = useCallback(async () => {
-    setLoading(true);
+    const cachedGoals = getCache<GoalListItem[]>("goals");
+    const cachedAreas = getCache<LifeAreaDTO[]>("areas");
+    if (cachedGoals) {
+      setGoals(cachedGoals);
+      setLoading(false);
+    }
+    if (cachedAreas) setAreas(cachedAreas);
+
     try {
       const [gRes, aRes] = await Promise.all([
         fetch("/api/goals", { cache: "no-store" }),
         fetch("/api/areas", { cache: "no-store" }),
       ]);
-      if (gRes.ok) setGoals(await gRes.json());
-      if (aRes.ok) setAreas(await aRes.json());
+      if (gRes.ok) {
+        const gData = await gRes.json();
+        setGoals(gData);
+        setCache("goals", gData);
+      }
+      if (aRes.ok) {
+        const aData = await aRes.json();
+        setAreas(aData);
+        setCache("areas", aData);
+      }
     } finally {
       setLoading(false);
     }

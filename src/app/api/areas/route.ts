@@ -33,18 +33,15 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const parsed = createLifeAreaSchema.parse(body);
-    const maxOrder = await prisma.lifeArea.aggregate({
-      _max: { sortOrder: true },
-    });
     const area = await prisma.lifeArea.create({
       data: {
         name: parsed.name,
         color: parsed.color,
         icon: parsed.icon,
-        sortOrder: parsed.sortOrder ?? (maxOrder._max.sortOrder ?? -1) + 1,
+        sortOrder: parsed.sortOrder ?? 99,
       },
     });
-    return jsonOk(area, 201);
+    return jsonOk({ ...area, goalCount: 0 }, 201);
   } catch (error) {
     return handleApiError(error);
   }

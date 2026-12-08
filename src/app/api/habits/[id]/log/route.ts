@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { habitLogSchema } from "@/lib/validators";
-import { handleApiError, jsonError, jsonOk } from "@/lib/api";
+import { handleApiError, jsonOk } from "@/lib/api";
 
 export async function POST(
   req: NextRequest,
@@ -9,9 +9,6 @@ export async function POST(
 ) {
   try {
     const { id: habitId } = await context.params;
-    const habit = await prisma.habit.findUnique({ where: { id: habitId } });
-    if (!habit) return jsonError("Habit not found", 404);
-
     const body = await req.json();
     const parsed = habitLogSchema.parse(body);
 

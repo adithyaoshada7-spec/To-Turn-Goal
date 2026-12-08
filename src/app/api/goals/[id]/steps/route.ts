@@ -9,9 +9,6 @@ export async function POST(
 ) {
   try {
     const { id: goalId } = await context.params;
-    const goal = await prisma.goal.findUnique({ where: { id: goalId } });
-    if (!goal) return jsonError("Goal not found", 404);
-
     const body = await req.json();
     const parsed = createStepSchema.parse(body);
 
@@ -23,11 +20,6 @@ export async function POST(
       }
     }
 
-    const maxOrder = await prisma.actionStep.aggregate({
-      where: { goalId },
-      _max: { sortOrder: true },
-    });
-
     const step = await prisma.actionStep.create({
       data: {
         goalId,
@@ -37,7 +29,7 @@ export async function POST(
         isCompleted: parsed.isCompleted,
         completedAt: parsed.isCompleted ? new Date() : null,
         priority: parsed.priority,
-        sortOrder: parsed.sortOrder ?? (maxOrder._max.sortOrder ?? -1) + 1,
+        sortOrder: parsed.sortOrder ?? 0,
       },
     });
 

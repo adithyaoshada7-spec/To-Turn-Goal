@@ -1,4 +1,5 @@
 import { NextRequest } from "next/server";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { getAppSettings } from "@/lib/settings";
 import { getTodayKeyInTimeZone } from "@/lib/dates";
@@ -7,43 +8,38 @@ import { computeGoalMetrics } from "@/lib/strategy";
 import { computeHabitStats } from "@/lib/habits";
 import { handleApiError, jsonError, jsonOk } from "@/lib/api";
 
-async function getEnrichedGoal(id: string) {
-  const goal = await prisma.goal.findFirst({
-    where: { id, deletedAt: null },
+const GOAL_FULL_INCLUDE = {
+  lifeArea: true,
+  milestones: {
+    orderBy: [{ targetDate: "asc" }, { sortOrder: "asc" }],
     include: {
-      lifeArea: true,
-      milestones: {
-        orderBy: [{ targetDate: "asc" }, { sortOrder: "asc" }],
-        include: {
-          steps: {
-            orderBy: [{ isCompleted: "asc" }, { sortOrder: "asc" }],
-          },
-        },
-      },
       steps: {
-        orderBy: [{ isCompleted: "asc" }, { sortOrder: "asc" }, { createdAt: "asc" }],
+        orderBy: [{ isCompleted: "asc" }, { sortOrder: "asc" }],
       },
-      habits: {
-        orderBy: { createdAt: "asc" },
-        include: {
-          logs: {
-            orderBy: { date: "desc" },
-          },
-        },
-      },
-      checkIns: {
+    },
+  },
+  steps: {
+    orderBy: [{ isCompleted: "asc" }, { sortOrder: "asc" }, { createdAt: "asc" }],
+  },
+  habits: {
+    orderBy: { createdAt: "asc" },
+    include: {
+      logs: {
         orderBy: { date: "desc" },
       },
     },
-  });
+  },
+  checkIns: {
+    orderBy: { date: "desc" },
+  },
+} satisfies Prisma.GoalInclude;
 
-  if (!goal) return null;
+type FullGoalRecord = Prisma.GoalGetPayload<{ include: typeof GOAL_FULL_INCLUDE }>;
 
-  const settings = await getAppSettings();
-  const todayKey = getTodayKeyInTimeZone(settings.timezone);
-
+function enrichGoal(goal: FullGoalRecord, todayKey: string) {
   return {
     ...goal,
+    todayKey,
     metrics: computeGoalMetrics(goal, todayKey),
     habits: goal.habits.map((h) => ({
       ...h,
@@ -58,9 +54,16 @@ export async function GET(
 ) {
   try {
     const { id } = await context.params;
-    const goal = await getEnrichedGoal(id);
+    const [goal, settings] = await Promise.all([
+      prisma.goal.findFirst({
+        where: { id, deletedAt: null },
+        include: GOAL_FULL_INCLUDE,
+      }),
+      getAppSettings(),
+    ]);
     if (!goal) return jsonError("Goal not found", 404);
-    return jsonOk(goal);
+    const todayKey = getTodayKeyInTimeZone(settings.timezone);
+    return jsonOk(enrichGoal(goal, todayKey));
   } catch (error) {
     return handleApiError(error);
   }
@@ -72,46 +75,68 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
-    const existing = await prisma.goal.findUnique({ where: { id } });
-    if (!existing) return jsonError("Goal not found", 404);
-
     const body = await req.json();
     const parsed = updateGoalSchema.parse(body);
 
-    const startDate = parsed.startDate ? new Date(parsed.startDate) : existing.startDate;
-    const deadline = parsed.deadline ? new Date(parsed.deadline) : existing.deadline;
-    if (deadline < startDate) {
-      return jsonError("Deadline must be on or after the start date", 400);
+    const needsExisting =
+      parsed.startDate !== undefined || parsed.deadline !== undefined;
+
+    let startDate: Date | undefined = parsed.startDate
+      ? new Date(parsed.startDate)
+      : undefined;
+    let deadline: Date | undefined = parsed.deadline
+      ? new Date(parsed.deadline)
+      : undefined;
+
+    if (needsExisting) {
+      const existing = await prisma.goal.findUnique({
+        where: { id },
+        select: { startDate: true, deadline: true },
+      });
+      if (!existing) return jsonError("Goal not found", 404);
+
+      const effectiveStart = startDate ?? existing.startDate;
+      const effectiveDeadline = deadline ?? existing.deadline;
+      if (effectiveDeadline < effectiveStart) {
+        return jsonError("Deadline must be on or after the start date", 400);
+      }
+      startDate = parsed.startDate ? effectiveStart : undefined;
+      deadline = parsed.deadline ? effectiveDeadline : undefined;
     }
 
-    let completedAt = existing.completedAt;
-    if (parsed.status === "COMPLETED" && existing.status !== "COMPLETED") {
-      completedAt = new Date();
-    } else if (parsed.status && parsed.status !== "COMPLETED") {
-      completedAt = null;
-    }
+    const statusUpdate =
+      parsed.status !== undefined
+        ? {
+            status: parsed.status,
+            completedAt: parsed.status === "COMPLETED" ? new Date() : null,
+          }
+        : {};
 
-    await prisma.goal.update({
-      where: { id },
-      data: {
-        ...(parsed.lifeAreaId !== undefined ? { lifeAreaId: parsed.lifeAreaId } : {}),
-        ...(parsed.title !== undefined ? { title: parsed.title } : {}),
-        ...(parsed.description !== undefined ? { description: parsed.description } : {}),
-        ...(parsed.why !== undefined ? { why: parsed.why } : {}),
-        ...(parsed.strategyNotes !== undefined ? { strategyNotes: parsed.strategyNotes } : {}),
-        ...(parsed.startDate !== undefined ? { startDate } : {}),
-        ...(parsed.deadline !== undefined ? { deadline } : {}),
-        ...(parsed.progressMode !== undefined ? { progressMode: parsed.progressMode } : {}),
-        ...(parsed.currentValue !== undefined ? { currentValue: parsed.currentValue } : {}),
-        ...(parsed.targetValue !== undefined ? { targetValue: parsed.targetValue } : {}),
-        ...(parsed.unit !== undefined ? { unit: parsed.unit } : {}),
-        ...(parsed.status !== undefined ? { status: parsed.status, completedAt } : {}),
-        ...(parsed.priority !== undefined ? { priority: parsed.priority } : {}),
-      },
-    });
+    const [updated, settings] = await Promise.all([
+      prisma.goal.update({
+        where: { id },
+        data: {
+          ...(parsed.lifeAreaId !== undefined ? { lifeAreaId: parsed.lifeAreaId } : {}),
+          ...(parsed.title !== undefined ? { title: parsed.title } : {}),
+          ...(parsed.description !== undefined ? { description: parsed.description } : {}),
+          ...(parsed.why !== undefined ? { why: parsed.why } : {}),
+          ...(parsed.strategyNotes !== undefined ? { strategyNotes: parsed.strategyNotes } : {}),
+          ...(startDate !== undefined ? { startDate } : {}),
+          ...(deadline !== undefined ? { deadline } : {}),
+          ...(parsed.progressMode !== undefined ? { progressMode: parsed.progressMode } : {}),
+          ...(parsed.currentValue !== undefined ? { currentValue: parsed.currentValue } : {}),
+          ...(parsed.targetValue !== undefined ? { targetValue: parsed.targetValue } : {}),
+          ...(parsed.unit !== undefined ? { unit: parsed.unit } : {}),
+          ...statusUpdate,
+          ...(parsed.priority !== undefined ? { priority: parsed.priority } : {}),
+        },
+        include: GOAL_FULL_INCLUDE,
+      }),
+      getAppSettings(),
+    ]);
 
-    const enriched = await getEnrichedGoal(id);
-    return jsonOk(enriched);
+    const todayKey = getTodayKeyInTimeZone(settings.timezone);
+    return jsonOk(enrichGoal(updated, todayKey));
   } catch (error) {
     return handleApiError(error);
   }

@@ -6,6 +6,8 @@ import { AlertCircle, Check, CheckSquare, Flame, RotateCcw } from "lucide-react"
 import { ConsistencyHeatmap } from "@/components/ConsistencyHeatmap";
 import { useToast } from "@/components/ToastProvider";
 import { addDaysToKey, toDateKey } from "@/lib/dates";
+import { computeHabitStats } from "@/lib/habits";
+import { getCache, invalidateRelatedCaches, setCache } from "@/lib/client-cache";
 import type { HabitStats, LifeAreaDTO } from "@/lib/types";
 
 interface HabitItem {
@@ -22,31 +24,45 @@ interface HabitItem {
   stats: HabitStats;
 }
 
+interface HabitsCache {
+  habits: HabitItem[];
+  todayKey: string;
+}
+
 export default function HabitsHubPage() {
   const { toast } = useToast();
-  const [habits, setHabits] = useState<HabitItem[]>([]);
-  const [todayKey, setTodayKey] = useState<string>(toDateKey());
-  const [loading, setLoading] = useState(true);
+  const initialCache = getCache<HabitsCache>("habits");
+
+  const [habits, setHabits] = useState<HabitItem[]>(() => initialCache?.habits ?? []);
+  const [todayKey, setTodayKey] = useState<string>(() => initialCache?.todayKey ?? toDateKey());
+  const [loading, setLoading] = useState(() => !initialCache);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadHabits = useCallback(async () => {
     setLoadError(null);
+    const cached = getCache<HabitsCache>("habits");
+    if (cached) {
+      setHabits(cached.habits);
+      setTodayKey(cached.todayKey);
+      setLoading(false);
+    }
     try {
       const res = await fetch("/api/habits", { cache: "no-store" });
       if (!res.ok) throw new Error("Failed");
       const json = await res.json();
-      if (Array.isArray(json)) {
-        setHabits(json);
-      } else {
-        setHabits(json.habits ?? []);
-        if (json.todayKey) setTodayKey(json.todayKey);
-      }
+      const nextHabits: HabitItem[] = Array.isArray(json) ? json : json.habits ?? [];
+      const nextToday = Array.isArray(json) ? todayKey : json.todayKey ?? todayKey;
+      setHabits(nextHabits);
+      setTodayKey(nextToday);
+      setCache("habits", { habits: nextHabits, todayKey: nextToday });
     } catch {
-      setLoadError("Could not load habits. Please retry.");
+      if (!cached) {
+        setLoadError("Could not load habits. Please retry.");
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [todayKey]);
 
   useEffect(() => {
     loadHabits();
@@ -85,17 +101,23 @@ export default function HabitsHubPage() {
     const prev = habits;
     const nextVal = !currentVal;
 
-    // Optimistic update
-    setHabits((list) =>
-      list.map((h) => {
-        if (h.id !== habit.id) return h;
-        const withoutDate = h.logs.filter((l) => l.date !== dateKey);
-        return {
-          ...h,
-          logs: [...withoutDate, { id: `opt-${dateKey}`, date: dateKey, completed: nextVal }],
-        };
-      })
-    );
+    const nextHabits = habits.map((h) => {
+      if (h.id !== habit.id) return h;
+      const withoutDate = h.logs.filter((l) => l.date !== dateKey);
+      const nextLogs = [
+        ...withoutDate,
+        { id: `opt-${dateKey}`, date: dateKey, completed: nextVal },
+      ];
+      return {
+        ...h,
+        logs: nextLogs,
+        stats: computeHabitStats(nextLogs, h.frequency, h.targetPerWeek, todayKey),
+      };
+    });
+
+    setHabits(nextHabits);
+    setCache("habits", { habits: nextHabits, todayKey });
+    invalidateRelatedCaches("dashboard", `goal:${habit.goal.id}`);
 
     try {
       const res = await fetch(`/api/habits/${habit.id}/log`, {
@@ -107,9 +129,9 @@ export default function HabitsHubPage() {
         }),
       });
       if (!res.ok) throw new Error("Failed");
-      loadHabits();
     } catch {
       setHabits(prev);
+      setCache("habits", { habits: prev, todayKey });
       toast({
         title: "Could not update habit log",
         description: "Reverted change. Please try again.",

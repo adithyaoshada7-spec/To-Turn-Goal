@@ -6,6 +6,7 @@ import { AlertCircle, CalendarClock, CheckCircle2, Circle, RotateCcw } from "luc
 import { PacingBadge } from "@/components/PacingBadge";
 import { useToast } from "@/components/ToastProvider";
 import { diffCalendarDays, formatRelativeCountdown, formatShortDate, toDateKey } from "@/lib/dates";
+import { getCache, invalidateRelatedCaches, setCache } from "@/lib/client-cache";
 import type { GoalMetrics, LifeAreaDTO } from "@/lib/types";
 
 interface TimelineMilestone {
@@ -27,32 +28,51 @@ interface TimelineGoal {
   milestones: TimelineMilestone[];
 }
 
+interface TimelineCache {
+  goals: TimelineGoal[];
+  todayKey: string;
+}
+
 export default function TimelinePage() {
   const { toast } = useToast();
-  const [goals, setGoals] = useState<TimelineGoal[]>([]);
-  const [todayKey, setTodayKey] = useState<string>(toDateKey());
-  const [loading, setLoading] = useState(true);
+  const initialCache = getCache<TimelineCache>("timeline");
+
+  const [goals, setGoals] = useState<TimelineGoal[]>(() => initialCache?.goals ?? []);
+  const [todayKey, setTodayKey] = useState<string>(() => initialCache?.todayKey ?? toDateKey());
+  const [loading, setLoading] = useState(() => !initialCache);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadGoals = useCallback(async () => {
     setLoadError(null);
+    const cached = getCache<TimelineCache>("timeline");
+    if (cached) {
+      setGoals(cached.goals);
+      setTodayKey(cached.todayKey);
+      setLoading(false);
+    }
     try {
       const [gRes, sRes] = await Promise.all([
         fetch("/api/goals?status=ACTIVE", { cache: "no-store" }),
         fetch("/api/settings", { cache: "no-store" }),
       ]);
       if (!gRes.ok) throw new Error("Failed");
-      setGoals(await gRes.json());
+      const nextGoals: TimelineGoal[] = await gRes.json();
+      let nextToday = todayKey;
       if (sRes.ok) {
         const s = await sRes.json();
-        if (s.todayKey) setTodayKey(s.todayKey);
+        if (s.todayKey) nextToday = s.todayKey;
       }
+      setGoals(nextGoals);
+      setTodayKey(nextToday);
+      setCache("timeline", { goals: nextGoals, todayKey: nextToday });
     } catch {
-      setLoadError("Could not load timeline data. Please retry.");
+      if (!cached) {
+        setLoadError("Could not load timeline data. Please retry.");
+      }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [todayKey]);
 
   useEffect(() => {
     loadGoals();
@@ -65,19 +85,20 @@ export default function TimelinePage() {
     const prev = goals;
     const nextVal = !m.isCompleted;
 
-    // Optimistic update
-    setGoals((list) =>
-      list.map((g) =>
-        g.id === m.goalId
-          ? {
-              ...g,
-              milestones: g.milestones.map((item) =>
-                item.id === m.id ? { ...item, isCompleted: nextVal } : item
-              ),
-            }
-          : g
-      )
+    const nextGoals = goals.map((g) =>
+      g.id === m.goalId
+        ? {
+            ...g,
+            milestones: g.milestones.map((item) =>
+              item.id === m.id ? { ...item, isCompleted: nextVal } : item
+            ),
+          }
+        : g
     );
+
+    setGoals(nextGoals);
+    setCache("timeline", { goals: nextGoals, todayKey });
+    invalidateRelatedCaches("dashboard", "goals", `goal:${m.goalId}`);
 
     try {
       const res = await fetch(`/api/milestones/${m.id}`, {
@@ -86,9 +107,9 @@ export default function TimelinePage() {
         body: JSON.stringify({ isCompleted: nextVal }),
       });
       if (!res.ok) throw new Error("Failed");
-      loadGoals();
     } catch {
       setGoals(prev);
+      setCache("timeline", { goals: prev, todayKey });
       toast({
         title: "Could not update milestone",
         description: "Reverted change. Please try again.",
@@ -247,7 +268,7 @@ export default function TimelinePage() {
                         }}
                       >
                         <div
-                          className="h-full rounded bg-emerald-500/85 dark:bg-emerald-500"
+                          className="h-full rounded bg-emerald-500/85 transition-all duration-300 dark:bg-emerald-500"
                           style={{ width: `${goal.metrics.actualProgress}%` }}
                         />
                       </div>

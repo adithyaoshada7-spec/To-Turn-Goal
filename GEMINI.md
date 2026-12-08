@@ -131,6 +131,7 @@
 ### Endpoints (`src/app/api/`)
 - `GET /api/health` — Live database connectivity check (`SELECT 1`).
 - `GET/PATCH /api/settings` — Reads/updates singleton `AppSetting.timezone` and returns `todayKey`.
+- `GET /api/settings/overview` — Single aggregated payload (`timezone`, `todayKey`, `areas`, `trashedGoals`) for `/settings`.
 - `GET/POST /api/areas`, `PATCH/DELETE /api/areas/[id]`
 - `GET/POST /api/goals` (supports `?trash=true`), `GET/PATCH/DELETE /api/goals/[id]` (soft-deletes by default; `?permanent=true` hard-deletes), `POST /api/goals/[id]/restore`
 - `POST /api/goals/[id]/milestones`, `PATCH/DELETE /api/milestones/[id]`
@@ -175,13 +176,17 @@
    - `CommandPalette` (`Ctrl+K` / `Cmd+K`) provides instant search across goals, routes, and actions.
    - `src/app/robots.ts` (`Disallow: /`) + `robots: { index: false, follow: false }` prevent search engines from indexing the personal Vercel deployment; `next.config.ts` attaches standard security headers (`nosniff`, `DENY`, `strict-origin-when-cross-origin`).
    - `src/app/manifest.ts`, `src/app/icon.tsx`, `src/app/apple-icon.tsx`, and `public/icon.svg` power mobile PWA installation alongside the mobile bottom navigation bar in `AppShell.tsx`.
-4. **Local Commands:**
+5. **Performance & Optimistic UI Architecture:**
+   - **Single-Query Mutations:** Hot mutation routes (`/api/habits/[id]/log`, `/api/steps/[id]`, `/api/goals/[id]/steps`, `/api/goals/[id]/milestones`, `/api/goals/[id]/habits`, `/api/goals/[id]`) execute a single Prisma write and map `P2025`/`P2003` errors to `404` via `handleApiError` (`src/lib/api.ts`).
+   - **0ms Optimistic Recomputation:** Client pages recompute `computeGoalMetrics()` and `computeHabitStats()` locally for instant UI feedback (with automatic rollback + error toast on failure), debouncing rapid numeric `+1`/`-1` updates (`350ms`).
+   - **Client SWR Cache:** `src/lib/client-cache.ts` caches route payloads in memory (`dashboard`, `goals`, `timeline`, `habits`, `settings-overview`, `areas`, `goal:<id>`) for zero-flash tab transitions while revalidating in the background.
+6. **Local Commands:**
    - Start dev server: `npm run dev` (or double-click `start-app.bat`)
    - Production build check: `npx tsc --noEmit && npm run build` (`build` runs `prisma generate && next build`)
    - Push schema changes to Postgres: `npx prisma db push`
    - Seed default Life Areas: `npm run db:seed`
    - Inspect database visually: `npm run db:studio`
-5. **Vercel + Supabase Deployment Checklist:**
+7. **Vercel + Supabase Deployment Checklist:**
    - Create a Supabase project and copy both connection strings from **Project Settings → Database → Connection string**:
      - `DATABASE_URL`: Transaction pooler URL (port `6543`, `?pgbouncer=true`).
      - `DIRECT_URL`: Session / Direct URL (port `5432`).

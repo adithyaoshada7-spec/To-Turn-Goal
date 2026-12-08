@@ -1,4 +1,4 @@
-import { addDaysToKey, getMondayWeekKey, toDateKey } from "@/lib/dates";
+import { addDaysToKey, getMondayWeekKey, resolveDateKey } from "@/lib/dates";
 import type { HabitFrequency, HabitStats, HeatmapCell } from "@/lib/types";
 
 export interface HabitLogInput {
@@ -13,9 +13,9 @@ export function computeHabitStats(
   logs: HabitLogInput[],
   frequency: HabitFrequency | string,
   targetPerWeek: number,
-  today: Date = new Date()
+  today: Date | string = new Date()
 ): HabitStats {
-  const todayKey = toDateKey(today);
+  const todayKey = resolveDateKey(today);
   const completedDates = new Set(
     logs.filter((l) => l.completed).map((l) => l.date)
   );
@@ -126,9 +126,9 @@ export function computeHabitStats(
 export function buildHeatmapCells(
   dateCounts: Record<string, number>,
   weeks = 20,
-  today: Date = new Date()
+  today: Date | string = new Date()
 ): HeatmapCell[][] {
-  const todayKey = toDateKey(today);
+  const todayKey = resolveDateKey(today);
   const currentMonday = getMondayWeekKey(todayKey);
   const startMonday = addDaysToKey(currentMonday, -(weeks - 1) * 7);
 

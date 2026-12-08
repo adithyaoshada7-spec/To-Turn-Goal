@@ -1,13 +1,18 @@
 import { prisma } from "@/lib/prisma";
+import { getAppSettings } from "@/lib/settings";
+import { getTodayKeyInTimeZone } from "@/lib/dates";
 import { computeHabitStats } from "@/lib/habits";
 import { handleApiError, jsonOk } from "@/lib/api";
 
 export async function GET() {
   try {
+    const settings = await getAppSettings();
+    const todayKey = getTodayKeyInTimeZone(settings.timezone);
+
     const habits = await prisma.habit.findMany({
       where: {
         isActive: true,
-        goal: { status: { in: ["ACTIVE", "PAUSED"] } },
+        goal: { status: { in: ["ACTIVE", "PAUSED"] }, deletedAt: null },
       },
       include: {
         goal: {
@@ -25,13 +30,13 @@ export async function GET() {
       orderBy: { createdAt: "asc" },
     });
 
-    const today = new Date();
-    return jsonOk(
-      habits.map((h) => ({
+    return jsonOk({
+      todayKey,
+      habits: habits.map((h) => ({
         ...h,
-        stats: computeHabitStats(h.logs, h.frequency, h.targetPerWeek, today),
-      }))
-    );
+        stats: computeHabitStats(h.logs, h.frequency, h.targetPerWeek, todayKey),
+      })),
+    });
   } catch (error) {
     return handleApiError(error);
   }

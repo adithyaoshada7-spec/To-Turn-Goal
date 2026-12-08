@@ -1,7 +1,8 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Inter } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/components/ThemeProvider";
+import { ToastProvider } from "@/components/ToastProvider";
 import { AppShell } from "@/components/AppShell";
 
 const inter = Inter({
@@ -13,6 +14,24 @@ export const metadata: Metadata = {
   title: "To Turn Goal — Goal + Deadline + Plan = Strategy",
   description:
     "Personal lifetime goal and strategy tracker built around Goal + Deadline + Plan = Strategy.",
+  robots: {
+    index: false,
+    follow: false,
+  },
+  appleWebApp: {
+    capable: true,
+    title: "To Turn Goal",
+    statusBarStyle: "default",
+  },
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#fafafa" },
+    { media: "(prefers-color-scheme: dark)", color: "#09090b" },
+  ],
 };
 
 const themeInitScript = `
@@ -38,7 +57,9 @@ export default function RootLayout({
       </head>
       <body className="font-sans">
         <ThemeProvider>
-          <AppShell>{children}</AppShell>
+          <ToastProvider>
+            <AppShell>{children}</AppShell>
+          </ToastProvider>
         </ThemeProvider>
       </body>
     </html>

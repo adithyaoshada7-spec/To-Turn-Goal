@@ -22,6 +22,8 @@ import { PacingBadge } from "@/components/PacingBadge";
 import { ProgressPaceBar } from "@/components/ProgressPaceBar";
 import { ConsistencyHeatmap } from "@/components/ConsistencyHeatmap";
 import { GoalFormModal } from "@/components/GoalFormModal";
+import { ConfirmModal } from "@/components/ConfirmModal";
+import { useToast } from "@/components/ToastProvider";
 import {
   addDaysToKey,
   formatRelativeCountdown,
@@ -106,6 +108,7 @@ type WorkspaceTab = "plan" | "habits" | "strategy";
 export default function GoalWorkspacePage() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
+  const { toast } = useToast();
   const goalId = params?.id;
 
   const [goal, setGoal] = useState<GoalWorkspaceData | null>(null);
@@ -113,6 +116,8 @@ export default function GoalWorkspacePage() {
   const [notFound, setNotFound] = useState(false);
   const [tab, setTab] = useState<WorkspaceTab>("plan");
   const [editOpen, setEditOpen] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deletingGoal, setDeletingGoal] = useState(false);
 
   // Numeric quick editor
   const [numericInput, setNumericInput] = useState("");
@@ -194,32 +199,71 @@ export default function GoalWorkspacePage() {
     return counts;
   }, [goal]);
 
-  const updateGoalField = async (patch: Record<string, unknown>) => {
+  const updateGoalField = async (
+    patch: Record<string, unknown>,
+    successTitle?: string
+  ) => {
     if (!goal) return;
-    const res = await fetch(`/api/goals/${goal.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch(`/api/goals/${goal.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) throw new Error("Failed");
       const updated = await res.json();
       setGoal(updated);
       setNumericInput(String(updated.currentValue));
+      if (successTitle) {
+        toast({ title: successTitle, variant: "success" });
+      }
+    } catch {
+      toast({
+        title: "Could not update goal",
+        description: "Please try again.",
+        variant: "error",
+      });
     }
   };
 
-  const handleDeleteGoal = async () => {
+  const handleConfirmDeleteGoal = async () => {
     if (!goal) return;
-    if (
-      !window.confirm(
-        `Permanently delete "${goal.title}" and all its milestones, steps, habits, and check-ins?`
-      )
-    ) {
-      return;
-    }
-    const res = await fetch(`/api/goals/${goal.id}`, { method: "DELETE" });
-    if (res.ok) {
+    const deletedId = goal.id;
+    const deletedTitle = goal.title;
+    setDeletingGoal(true);
+    try {
+      const res = await fetch(`/api/goals/${deletedId}`, { method: "DELETE" });
+      if (!res.ok) throw new Error("Failed");
+      setConfirmDeleteOpen(false);
       router.push("/goals");
+      toast({
+        title: "Moved goal to Trash",
+        description: deletedTitle,
+        variant: "info",
+        durationMs: 8000,
+        action: {
+          label: "Undo",
+          onClick: async () => {
+            const restoreRes = await fetch(`/api/goals/${deletedId}/restore`, {
+              method: "POST",
+            });
+            if (restoreRes.ok) {
+              toast({ title: "Goal restored", variant: "success" });
+              window.dispatchEvent(new CustomEvent("goal-data-changed"));
+              router.push(`/goals/${deletedId}`);
+            } else {
+              toast({ title: "Could not restore goal", variant: "error" });
+            }
+          },
+        },
+      });
+    } catch {
+      toast({
+        title: "Could not delete goal",
+        variant: "error",
+      });
+    } finally {
+      setDeletingGoal(false);
     }
   };
 
@@ -237,21 +281,38 @@ export default function GoalWorkspacePage() {
     if (res.ok) {
       setMilestoneTitle("");
       loadGoal();
+    } else {
+      toast({ title: "Could not add milestone", variant: "error" });
     }
   };
 
   const toggleMilestone = async (m: MilestoneItem) => {
-    await fetch(`/api/milestones/${m.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isCompleted: !m.isCompleted }),
+    if (!goal) return;
+    const prev = goal;
+    const nextVal = !m.isCompleted;
+    setGoal({
+      ...goal,
+      milestones: goal.milestones.map((item) =>
+        item.id === m.id ? { ...item, isCompleted: nextVal } : item
+      ),
     });
-    loadGoal();
+    try {
+      const res = await fetch(`/api/milestones/${m.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isCompleted: nextVal }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      loadGoal();
+    } catch {
+      setGoal(prev);
+      toast({ title: "Could not update milestone", variant: "error" });
+    }
   };
 
   const deleteMilestone = async (id: string) => {
-    await fetch(`/api/milestones/${id}`, { method: "DELETE" });
-    loadGoal();
+    const res = await fetch(`/api/milestones/${id}`, { method: "DELETE" });
+    if (res.ok) loadGoal();
   };
 
   const handleAddStep = async (e: React.FormEvent) => {
@@ -271,21 +332,38 @@ export default function GoalWorkspacePage() {
       setStepTitle("");
       setStepDueDate("");
       loadGoal();
+    } else {
+      toast({ title: "Could not add action step", variant: "error" });
     }
   };
 
   const toggleStep = async (step: StepItem) => {
-    await fetch(`/api/steps/${step.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isCompleted: !step.isCompleted }),
+    if (!goal) return;
+    const prev = goal;
+    const nextVal = !step.isCompleted;
+    setGoal({
+      ...goal,
+      steps: goal.steps.map((s) =>
+        s.id === step.id ? { ...s, isCompleted: nextVal } : s
+      ),
     });
-    loadGoal();
+    try {
+      const res = await fetch(`/api/steps/${step.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isCompleted: nextVal }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      loadGoal();
+    } catch {
+      setGoal(prev);
+      toast({ title: "Could not update step", variant: "error" });
+    }
   };
 
   const deleteStep = async (id: string) => {
-    await fetch(`/api/steps/${id}`, { method: "DELETE" });
-    loadGoal();
+    const res = await fetch(`/api/steps/${id}`, { method: "DELETE" });
+    if (res.ok) loadGoal();
   };
 
   const handleAddHabit = async (e: React.FormEvent) => {
@@ -302,7 +380,10 @@ export default function GoalWorkspacePage() {
     });
     if (res.ok) {
       setHabitTitle("");
+      toast({ title: "Habit added", variant: "success" });
       loadGoal();
+    } else {
+      toast({ title: "Could not add habit", variant: "error" });
     }
   };
 
@@ -311,24 +392,47 @@ export default function GoalWorkspacePage() {
     dateKey: string,
     currentlyDone: boolean
   ) => {
-    await fetch(`/api/habits/${habit.id}/log`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ date: dateKey, completed: !currentlyDone }),
+    if (!goal) return;
+    const prev = goal;
+    const nextVal = !currentlyDone;
+    setGoal({
+      ...goal,
+      habits: goal.habits.map((h) => {
+        if (h.id !== habit.id) return h;
+        const filtered = h.logs.filter((l) => l.date !== dateKey);
+        return {
+          ...h,
+          logs: [...filtered, { id: `opt-${dateKey}`, date: dateKey, completed: nextVal }],
+        };
+      }),
     });
-    loadGoal();
+    try {
+      const res = await fetch(`/api/habits/${habit.id}/log`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ date: dateKey, completed: nextVal }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      loadGoal();
+    } catch {
+      setGoal(prev);
+      toast({ title: "Could not update habit log", variant: "error" });
+    }
   };
 
   const deleteHabit = async (id: string) => {
-    await fetch(`/api/habits/${id}`, { method: "DELETE" });
-    loadGoal();
+    const res = await fetch(`/api/habits/${id}`, { method: "DELETE" });
+    if (res.ok) loadGoal();
   };
 
   const handleSavePlaybook = async () => {
     if (!goal) return;
     setSavingPlaybook(true);
     try {
-      await updateGoalField({ strategyNotes: playbook });
+      await updateGoalField(
+        { strategyNotes: playbook },
+        "Strategy playbook saved"
+      );
       setPlaybookSavedAt(
         new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       );
@@ -356,7 +460,10 @@ export default function GoalWorkspacePage() {
         setWins("");
         setBlockers("");
         setAdjustment("");
+        toast({ title: "Check-in logged", variant: "success" });
         loadGoal();
+      } else {
+        toast({ title: "Could not save check-in", variant: "error" });
       }
     } finally {
       setSavingCheckIn(false);
@@ -420,7 +527,12 @@ export default function GoalWorkspacePage() {
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={goal.status}
-            onChange={(e) => updateGoalField({ status: e.target.value })}
+            onChange={(e) =>
+              updateGoalField(
+                { status: e.target.value },
+                `Status updated to ${e.target.value}`
+              )
+            }
             className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
           >
             <option value="ACTIVE">Status: Active</option>
@@ -440,7 +552,8 @@ export default function GoalWorkspacePage() {
 
           <button
             type="button"
-            onClick={handleDeleteGoal}
+            onClick={() => setConfirmDeleteOpen(true)}
+            aria-label="Delete goal"
             className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:border-zinc-800 dark:bg-zinc-900 dark:text-rose-400"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -1173,6 +1286,17 @@ export default function GoalWorkspacePage() {
           unit: goal.unit,
           priority: goal.priority,
         }}
+      />
+
+      <ConfirmModal
+        open={confirmDeleteOpen}
+        title="Move goal to Trash?"
+        description={`"${goal.title}" will be moved to Recently Deleted in Settings. You can undo right away or restore it anytime later.`}
+        confirmLabel="Move to Trash"
+        variant="danger"
+        loading={deletingGoal}
+        onConfirm={handleConfirmDeleteGoal}
+        onCancel={() => setConfirmDeleteOpen(false)}
       />
     </div>
   );

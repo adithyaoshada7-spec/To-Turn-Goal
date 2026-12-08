@@ -1,20 +1,21 @@
 import { prisma } from "@/lib/prisma";
 import { ensureDefaultLifeAreas } from "@/lib/defaults";
+import { getAppSettings } from "@/lib/settings";
 import { computeGoalMetrics } from "@/lib/strategy";
 import { computeHabitStats } from "@/lib/habits";
-import { toDateKey } from "@/lib/dates";
+import { getTodayKeyInTimeZone } from "@/lib/dates";
 import { handleApiError, jsonOk } from "@/lib/api";
 
 export async function GET() {
   try {
     await ensureDefaultLifeAreas();
-    const today = new Date();
-    const todayKey = toDateKey(today);
+    const settings = await getAppSettings();
+    const todayKey = getTodayKeyInTimeZone(settings.timezone);
 
     const [activeGoals, totalGoalsCount, completedGoalsCount, habits, pendingSteps] =
       await Promise.all([
         prisma.goal.findMany({
-          where: { status: "ACTIVE" },
+          where: { status: "ACTIVE", deletedAt: null },
           include: {
             lifeArea: true,
             milestones: { orderBy: { targetDate: "asc" } },
@@ -23,12 +24,12 @@ export async function GET() {
           },
           orderBy: { deadline: "asc" },
         }),
-        prisma.goal.count(),
-        prisma.goal.count({ where: { status: "COMPLETED" } }),
+        prisma.goal.count({ where: { deletedAt: null } }),
+        prisma.goal.count({ where: { status: "COMPLETED", deletedAt: null } }),
         prisma.habit.findMany({
           where: {
             isActive: true,
-            goal: { status: "ACTIVE" },
+            goal: { status: "ACTIVE", deletedAt: null },
           },
           include: {
             goal: {
@@ -41,7 +42,7 @@ export async function GET() {
         prisma.actionStep.findMany({
           where: {
             isCompleted: false,
-            goal: { status: "ACTIVE" },
+            goal: { status: "ACTIVE", deletedAt: null },
           },
           include: {
             goal: {
@@ -58,7 +59,7 @@ export async function GET() {
 
     const enrichedGoals = activeGoals.map((g) => ({
       ...g,
-      metrics: computeGoalMetrics(g, today),
+      metrics: computeGoalMetrics(g, todayKey),
     }));
 
     const onTrackCount = enrichedGoals.filter(
@@ -76,7 +77,7 @@ export async function GET() {
 
     const enrichedHabits = habits.map((h) => ({
       ...h,
-      stats: computeHabitStats(h.logs, h.frequency, h.targetPerWeek, today),
+      stats: computeHabitStats(h.logs, h.frequency, h.targetPerWeek, todayKey),
     }));
 
     const habitsDoneToday = enrichedHabits.filter(

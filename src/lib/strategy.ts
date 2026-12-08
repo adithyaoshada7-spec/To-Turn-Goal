@@ -31,7 +31,7 @@ function formatPaceNumber(value: number): string {
  */
 export function computeGoalMetrics(
   goal: GoalMetricInput,
-  today: Date = new Date()
+  today: Date | string = new Date()
 ): GoalMetrics {
   const steps = goal.steps ?? [];
   const milestones = goal.milestones ?? [];

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isValidTimeZone } from "@/lib/dates";
 
 export const progressModeSchema = z.enum(["AUTO_TASKS", "NUMERIC"]);
 export const goalStatusSchema = z.enum(["ACTIVE", "PAUSED", "COMPLETED", "ARCHIVED"]);
@@ -80,10 +81,23 @@ export const createCheckInSchema = z.object({
   strategyAdjustment: z.string().max(4000).optional().default(""),
 });
 
+export const updateSettingsSchema = z.object({
+  timezone: z
+    .string()
+    .trim()
+    .min(1)
+    .refine(isValidTimeZone, "Invalid IANA timezone identifier"),
+});
+
 export const backupSchema = z.object({
   schemaVersion: z.literal(1),
   exportedAt: z.string(),
   data: z.object({
+    settings: z
+      .object({
+        timezone: z.string(),
+      })
+      .optional(),
     lifeAreas: z.array(
       z.object({
         id: z.string(),
@@ -111,6 +125,7 @@ export const backupSchema = z.object({
         status: goalStatusSchema,
         priority: prioritySchema,
         completedAt: z.string().nullable(),
+        deletedAt: z.string().nullable().optional(),
         createdAt: z.string(),
         updatedAt: z.string(),
       })

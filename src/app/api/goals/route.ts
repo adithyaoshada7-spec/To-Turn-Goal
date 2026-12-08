@@ -1,6 +1,8 @@
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { ensureDefaultLifeAreas } from "@/lib/defaults";
+import { getAppSettings } from "@/lib/settings";
+import { getTodayKeyInTimeZone } from "@/lib/dates";
 import { createGoalSchema } from "@/lib/validators";
 import { computeGoalMetrics } from "@/lib/strategy";
 import { handleApiError, jsonError, jsonOk } from "@/lib/api";
@@ -8,13 +10,18 @@ import { handleApiError, jsonError, jsonOk } from "@/lib/api";
 export async function GET(req: NextRequest) {
   try {
     await ensureDefaultLifeAreas();
+    const settings = await getAppSettings();
+    const todayKey = getTodayKeyInTimeZone(settings.timezone);
+
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status");
     const lifeAreaId = searchParams.get("lifeAreaId");
     const search = searchParams.get("search")?.trim();
+    const trash = searchParams.get("trash") === "true";
 
     const goals = await prisma.goal.findMany({
       where: {
+        deletedAt: trash ? { not: null } : null,
         ...(status && status !== "ALL" ? { status } : {}),
         ...(lifeAreaId && lifeAreaId !== "ALL" ? { lifeAreaId } : {}),
         ...(search
@@ -39,13 +46,14 @@ export async function GET(req: NextRequest) {
           select: { habits: true, checkIns: true },
         },
       },
-      orderBy: [{ deadline: "asc" }, { createdAt: "desc" }],
+      orderBy: trash
+        ? [{ deletedAt: "desc" }]
+        : [{ deadline: "asc" }, { createdAt: "desc" }],
     });
 
-    const today = new Date();
     const enriched = goals.map((goal) => ({
       ...goal,
-      metrics: computeGoalMetrics(goal, today),
+      metrics: computeGoalMetrics(goal, todayKey),
     }));
 
     return jsonOk(enriched);
@@ -92,10 +100,13 @@ export async function POST(req: NextRequest) {
       },
     });
 
+    const settings = await getAppSettings();
+    const todayKey = getTodayKeyInTimeZone(settings.timezone);
+
     return jsonOk(
       {
         ...goal,
-        metrics: computeGoalMetrics(goal),
+        metrics: computeGoalMetrics(goal, todayKey),
       },
       201
     );

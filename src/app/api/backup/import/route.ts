@@ -1,14 +1,36 @@
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { backupSchema } from "@/lib/validators";
-import { handleApiError, jsonOk } from "@/lib/api";
+import { isValidTimeZone } from "@/lib/dates";
+import { handleApiError, jsonError, jsonOk } from "@/lib/api";
+
+const MAX_BACKUP_BYTES = 10 * 1024 * 1024; // 10 MB
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const raw = await req.text();
+    if (Buffer.byteLength(raw, "utf8") > MAX_BACKUP_BYTES) {
+      return jsonError("Backup file exceeds the 10 MB limit", 413);
+    }
+
+    let body: unknown;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      return jsonError("Invalid JSON file", 400);
+    }
+
     const parsed = backupSchema.parse(body);
-    const { lifeAreas, goals, milestones, steps, habits, habitLogs, checkIns } =
-      parsed.data;
+    const {
+      settings,
+      lifeAreas,
+      goals,
+      milestones,
+      steps,
+      habits,
+      habitLogs,
+      checkIns,
+    } = parsed.data;
 
     await prisma.$transaction(async (tx) => {
       // Clear child tables first, then parents
@@ -19,6 +41,14 @@ export async function POST(req: NextRequest) {
       await tx.milestone.deleteMany();
       await tx.goal.deleteMany();
       await tx.lifeArea.deleteMany();
+
+      if (settings && isValidTimeZone(settings.timezone)) {
+        await tx.appSetting.upsert({
+          where: { id: "default" },
+          update: { timezone: settings.timezone },
+          create: { id: "default", timezone: settings.timezone },
+        });
+      }
 
       if (lifeAreas.length > 0) {
         await tx.lifeArea.createMany({
@@ -51,6 +81,7 @@ export async function POST(req: NextRequest) {
             status: g.status,
             priority: g.priority,
             completedAt: g.completedAt ? new Date(g.completedAt) : null,
+            deletedAt: g.deletedAt ? new Date(g.deletedAt) : null,
             createdAt: new Date(g.createdAt),
             updatedAt: new Date(g.updatedAt),
           })),

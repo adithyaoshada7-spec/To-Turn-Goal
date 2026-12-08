@@ -2,16 +2,23 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Clock,
   Database,
   Download,
+  FileSpreadsheet,
+  FileText,
   Monitor,
   Moon,
   Plus,
+  RotateCcw,
   Sun,
   Trash2,
   Upload,
 } from "lucide-react";
 import { useTheme, type ThemeMode } from "@/components/ThemeProvider";
+import { useToast } from "@/components/ToastProvider";
+import { ConfirmModal } from "@/components/ConfirmModal";
+import { formatShortDate } from "@/lib/dates";
 import type { LifeAreaDTO } from "@/lib/types";
 
 const COLOR_SWATCHES = [
@@ -25,29 +32,110 @@ const COLOR_SWATCHES = [
   "#14b8a6",
 ];
 
+const COMMON_TIMEZONES = [
+  "Asia/Colombo",
+  "Asia/Kolkata",
+  "Asia/Singapore",
+  "Asia/Tokyo",
+  "Asia/Dubai",
+  "Europe/London",
+  "Europe/Berlin",
+  "America/New_York",
+  "America/Chicago",
+  "America/Los_Angeles",
+  "Australia/Sydney",
+  "UTC",
+];
+
+interface TrashedGoal {
+  id: string;
+  title: string;
+  deletedAt: string | null;
+  lifeArea: LifeAreaDTO | null;
+}
+
+type ConfirmActionState =
+  | { type: "delete-area"; area: LifeAreaDTO }
+  | { type: "import-backup"; payload: unknown; fileName: string }
+  | { type: "permanent-delete-goal"; goal: TrashedGoal }
+  | null;
+
 export default function SettingsPage() {
   const { theme, setTheme } = useTheme();
+  const { toast } = useToast();
+
   const [areas, setAreas] = useState<LifeAreaDTO[]>([]);
+  const [trashedGoals, setTrashedGoals] = useState<TrashedGoal[]>([]);
+  const [timezone, setTimezone] = useState("Asia/Colombo");
+  const [todayKey, setTodayKey] = useState("");
+  const [savingTimezone, setSavingTimezone] = useState(false);
+
   const [newAreaName, setNewAreaName] = useState("");
   const [newAreaColor, setNewAreaColor] = useState(COLOR_SWATCHES[0]);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const [confirmState, setConfirmState] = useState<ConfirmActionState>(null);
+  const [confirmLoading, setConfirmLoading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const loadAreas = useCallback(async () => {
-    const res = await fetch("/api/areas", { cache: "no-store" });
-    if (res.ok) setAreas(await res.json());
+  const loadAll = useCallback(async () => {
+    const [aRes, sRes, tRes] = await Promise.all([
+      fetch("/api/areas", { cache: "no-store" }),
+      fetch("/api/settings", { cache: "no-store" }),
+      fetch("/api/goals?trash=true", { cache: "no-store" }),
+    ]);
+    if (aRes.ok) setAreas(await aRes.json());
+    if (sRes.ok) {
+      const s = await sRes.json();
+      if (s.timezone) setTimezone(s.timezone);
+      if (s.todayKey) setTodayKey(s.todayKey);
+    }
+    if (tRes.ok) setTrashedGoals(await tRes.json());
   }, []);
 
   useEffect(() => {
-    loadAreas();
-  }, [loadAreas]);
+    loadAll();
+  }, [loadAll]);
+
+  const handleSaveTimezone = async (nextTz: string) => {
+    setSavingTimezone(true);
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ timezone: nextTz.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast({
+          title: "Invalid timezone",
+          description: data.error || "Please enter a valid IANA timezone.",
+          variant: "error",
+        });
+        return;
+      }
+      setTimezone(data.timezone);
+      setTodayKey(data.todayKey);
+      toast({
+        title: "Timezone updated",
+        description: `${data.timezone} (Today: ${data.todayKey})`,
+        variant: "success",
+      });
+      window.dispatchEvent(new CustomEvent("goal-data-changed"));
+    } finally {
+      setSavingTimezone(false);
+    }
+  };
+
+  const handleUseDeviceTimezone = () => {
+    const detected = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (detected) {
+      setTimezone(detected);
+      handleSaveTimezone(detected);
+    }
+  };
 
   const handleAddArea = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage(null);
-    setStatusMessage(null);
     if (!newAreaName.trim()) return;
     const res = await fetch("/api/areas", {
       method: "POST",
@@ -59,12 +147,16 @@ export default function SettingsPage() {
     });
     const data = await res.json();
     if (!res.ok) {
-      setErrorMessage(data.error || "Could not create Life Area");
+      toast({
+        title: "Could not create Life Area",
+        description: data.error,
+        variant: "error",
+      });
       return;
     }
     setNewAreaName("");
-    setStatusMessage(`Added Life Area "${data.name}".`);
-    loadAreas();
+    toast({ title: `Added Life Area "${data.name}"`, variant: "success" });
+    loadAll();
   };
 
   const handleRenameArea = async (area: LifeAreaDTO, name: string) => {
@@ -75,7 +167,10 @@ export default function SettingsPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: trimmed }),
     });
-    if (res.ok) loadAreas();
+    if (res.ok) {
+      toast({ title: "Life Area renamed", variant: "success" });
+      loadAll();
+    }
   };
 
   const handleRecolorArea = async (area: LifeAreaDTO, color: string) => {
@@ -84,67 +179,104 @@ export default function SettingsPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ color }),
     });
-    if (res.ok) loadAreas();
+    if (res.ok) loadAll();
   };
 
-  const handleDeleteArea = async (area: LifeAreaDTO) => {
-    if (
-      !window.confirm(
-        `Delete Life Area "${area.name}"? Any goals inside it will be kept as Uncategorized.`
-      )
-    ) {
-      return;
-    }
-    const res = await fetch(`/api/areas/${area.id}`, { method: "DELETE" });
-    if (res.ok) {
-      setStatusMessage(`Deleted Life Area "${area.name}".`);
-      loadAreas();
-    }
-  };
-
-  const handleExport = () => {
-    window.location.href = "/api/backup/export";
-  };
-
-  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setErrorMessage(null);
-    setStatusMessage(null);
-
-    if (
-      !window.confirm(
-        "Restoring a backup replaces your current local database with the contents of this file. Continue?"
-      )
-    ) {
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      return;
-    }
-
-    setImporting(true);
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      const res = await fetch("/api/backup/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(parsed),
+      setConfirmState({
+        type: "import-backup",
+        payload: parsed,
+        fileName: file.name,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setErrorMessage(data.error || "Invalid backup file");
-        return;
-      }
-      setStatusMessage(
-        `Backup restored: ${data.counts.goals} goals, ${data.counts.steps} steps, ${data.counts.habits} habits, ${data.counts.checkIns} check-ins.`
-      );
-      loadAreas();
-      window.dispatchEvent(new CustomEvent("goal-data-changed"));
     } catch {
-      setErrorMessage("Could not parse backup JSON file.");
+      toast({
+        title: "Invalid JSON file",
+        description: "Could not parse the selected backup file.",
+        variant: "error",
+      });
     } finally {
-      setImporting(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const handleRestoreTrashedGoal = async (goal: TrashedGoal) => {
+    const res = await fetch(`/api/goals/${goal.id}/restore`, {
+      method: "POST",
+    });
+    if (res.ok) {
+      toast({
+        title: "Goal restored",
+        description: goal.title,
+        variant: "success",
+      });
+      loadAll();
+      window.dispatchEvent(new CustomEvent("goal-data-changed"));
+    } else {
+      toast({ title: "Could not restore goal", variant: "error" });
+    }
+  };
+
+  const executeConfirmAction = async () => {
+    if (!confirmState) return;
+    setConfirmLoading(true);
+    try {
+      if (confirmState.type === "delete-area") {
+        const res = await fetch(`/api/areas/${confirmState.area.id}`, {
+          method: "DELETE",
+        });
+        if (res.ok) {
+          toast({
+            title: `Deleted "${confirmState.area.name}"`,
+            variant: "info",
+          });
+          loadAll();
+        }
+      } else if (confirmState.type === "import-backup") {
+        setImporting(true);
+        const res = await fetch("/api/backup/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(confirmState.payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          toast({
+            title: "Backup restore failed",
+            description: data.error || "Invalid backup structure",
+            variant: "error",
+          });
+        } else {
+          toast({
+            title: "Backup restored",
+            description: `${data.counts.goals} goals, ${data.counts.steps} steps, ${data.counts.habits} habits`,
+            variant: "success",
+          });
+          loadAll();
+          window.dispatchEvent(new CustomEvent("goal-data-changed"));
+        }
+        setImporting(false);
+      } else if (confirmState.type === "permanent-delete-goal") {
+        const res = await fetch(
+          `/api/goals/${confirmState.goal.id}?permanent=true`,
+          { method: "DELETE" }
+        );
+        if (res.ok) {
+          toast({
+            title: "Permanently deleted goal",
+            description: confirmState.goal.title,
+            variant: "info",
+          });
+          loadAll();
+        }
+      }
+    } finally {
+      setConfirmLoading(false);
+      setConfirmState(null);
     }
   };
 
@@ -154,6 +286,33 @@ export default function SettingsPage() {
     { value: "system", label: "System", icon: <Monitor className="h-4 w-4" /> },
   ];
 
+  const confirmModalCopy =
+    confirmState?.type === "delete-area"
+      ? {
+          title: `Delete Life Area "${confirmState.area.name}"?`,
+          description:
+            "Any goals inside this area will be preserved as Uncategorized.",
+          confirmLabel: "Delete Area",
+          variant: "danger" as const,
+        }
+      : confirmState?.type === "import-backup"
+      ? {
+          title: `Restore backup "${confirmState.fileName}"?`,
+          description:
+            "This replaces your current database with the contents of this backup file. Export a backup first if you want to keep your current state.",
+          confirmLabel: "Restore Backup",
+          variant: "danger" as const,
+        }
+      : confirmState?.type === "permanent-delete-goal"
+      ? {
+          title: `Permanently delete "${confirmState.goal.title}"?`,
+          description:
+            "This cannot be undone. All milestones, action steps, habits, and check-ins for this goal will be removed forever.",
+          confirmLabel: "Delete Forever",
+          variant: "danger" as const,
+        }
+      : null;
+
   return (
     <div className="space-y-8">
       <div>
@@ -161,47 +320,99 @@ export default function SettingsPage() {
           Settings & Lifetime Backup
         </h1>
         <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-          Customize appearance, manage Life Areas, and keep portable backups of your lifetime data.
+          Configure appearance, timezone accuracy, Life Areas, portable exports, and deleted goals.
         </p>
       </div>
 
-      {statusMessage && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
-          {statusMessage}
-        </div>
-      )}
-      {errorMessage && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-400">
-          {errorMessage}
-        </div>
-      )}
+      {/* Appearance & Timezone */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-[#111113]">
+          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+            Appearance
+          </h2>
+          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+            Switch between Light, Dark, or follow your device theme.
+          </p>
+          <div className="mt-4 grid grid-cols-3 gap-2">
+            {themeOptions.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setTheme(opt.value)}
+                className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition ${
+                  theme === opt.value
+                    ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
+                    : "border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900"
+                }`}
+              >
+                {opt.icon}
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </section>
 
-      {/* Appearance */}
-      <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-[#111113]">
-        <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-          Appearance
-        </h2>
-        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-          Switch between Light, Dark, or follow your Windows theme.
-        </p>
-        <div className="mt-4 grid max-w-md grid-cols-3 gap-2">
-          {themeOptions.map((opt) => (
+        <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-[#111113]">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Timezone (Deadline & Streak Accuracy)
+              </h2>
+              <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                Current calendar day: <strong className="text-zinc-800 dark:text-zinc-200">{todayKey || "—"}</strong>
+              </p>
+            </div>
             <button
-              key={opt.value}
               type="button"
-              onClick={() => setTheme(opt.value)}
-              className={`flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition ${
-                theme === opt.value
-                  ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
-                  : "border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-400 dark:hover:bg-zinc-900"
-              }`}
+              onClick={handleUseDeviceTimezone}
+              disabled={savingTimezone}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-800"
             >
-              {opt.icon}
-              {opt.label}
+              <Clock className="h-3 w-3" />
+              Use Device TZ
             </button>
-          ))}
-        </div>
-      </section>
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <select
+              value={COMMON_TIMEZONES.includes(timezone) ? timezone : "CUSTOM"}
+              onChange={(e) => {
+                if (e.target.value !== "CUSTOM") {
+                  setTimezone(e.target.value);
+                  handleSaveTimezone(e.target.value);
+                }
+              }}
+              className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+            >
+              {COMMON_TIMEZONES.map((tz) => (
+                <option key={tz} value={tz}>
+                  {tz}
+                </option>
+              ))}
+              {!COMMON_TIMEZONES.includes(timezone) && (
+                <option value="CUSTOM">Custom ({timezone})</option>
+              )}
+            </select>
+
+            <input
+              type="text"
+              value={timezone}
+              onChange={(e) => setTimezone(e.target.value)}
+              placeholder="IANA timezone (e.g. Asia/Colombo)"
+              className="min-w-[160px] flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900"
+            />
+
+            <button
+              type="button"
+              onClick={() => handleSaveTimezone(timezone)}
+              disabled={savingTimezone}
+              className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+            >
+              {savingTimezone ? "Saving..." : "Save"}
+            </button>
+          </div>
+        </section>
+      </div>
 
       {/* Life Areas */}
       <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-[#111113]">
@@ -272,7 +483,7 @@ export default function SettingsPage() {
 
               <button
                 type="button"
-                onClick={() => handleDeleteArea(area)}
+                onClick={() => setConfirmState({ type: "delete-area", area })}
                 className="rounded-md p-1.5 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
                 title="Delete Life Area"
               >
@@ -283,30 +494,54 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* Lifetime Backup */}
+      {/* Lifetime Exports & Backup */}
       <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-[#111113]">
         <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-          Lifetime Data Backup & Portability
+          Lifetime Exports & Portable Backup
         </h2>
         <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-          Export your complete history as standard JSON anytime, or restore from a previous backup.
+          Download full JSON backups (restorable anytime), human-readable Markdown strategy reports, or CSV goal spreadsheets.
         </p>
 
-        <div className="mt-4 flex flex-wrap items-center gap-3">
+        <div className="mt-4 flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            onClick={handleExport}
+            onClick={() => {
+              window.location.href = "/api/backup/export";
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
           >
             <Download className="h-3.5 w-3.5" />
             Export Full Backup (.json)
           </button>
 
+          <button
+            type="button"
+            onClick={() => {
+              window.location.href = "/api/export/markdown";
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            Export Strategy Report (.md)
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              window.location.href = "/api/export/csv";
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            Export Goals (.csv)
+          </button>
+
           <input
             ref={fileInputRef}
             type="file"
             accept="application/json,.json"
-            onChange={handleImportFile}
+            onChange={handleFileSelected}
             className="hidden"
           />
           <button
@@ -316,7 +551,7 @@ export default function SettingsPage() {
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
           >
             <Upload className="h-3.5 w-3.5" />
-            {importing ? "Restoring..." : "Import / Restore Backup (.json)"}
+            {importing ? "Restoring..." : "Import / Restore (.json)"}
           </button>
         </div>
 
@@ -326,10 +561,97 @@ export default function SettingsPage() {
             PostgreSQL Storage (Supabase & Vercel Ready)
           </div>
           <p className="mt-1.5 leading-relaxed">
-            Your database uses PostgreSQL via Prisma (<code className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-[11px] dark:bg-zinc-800">DATABASE_URL</code> and <code className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-[11px] dark:bg-zinc-800">DIRECT_URL</code>). Export a full <code className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-[11px] dark:bg-zinc-800">.json</code> backup anytime to keep a personal offline copy or move data between environments.
+            Your database uses PostgreSQL via Prisma (
+            <code className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-[11px] dark:bg-zinc-800">
+              DATABASE_URL
+            </code>{" "}
+            and{" "}
+            <code className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-[11px] dark:bg-zinc-800">
+              DIRECT_URL
+            </code>
+            ). Export a full{" "}
+            <code className="rounded bg-zinc-200/70 px-1.5 py-0.5 text-[11px] dark:bg-zinc-800">
+              .json
+            </code>{" "}
+            backup anytime to keep a personal offline copy or move data between environments.
           </p>
         </div>
       </section>
+
+      {/* Recently Deleted (Trash) */}
+      <section className="rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-[#111113]">
+        <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+          Recently Deleted (Trash)
+        </h2>
+        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+          Deleted goals stay here safely until you restore them or delete them forever.
+        </p>
+
+        {trashedGoals.length === 0 ? (
+          <p className="mt-4 text-xs text-zinc-400">Trash is empty.</p>
+        ) : (
+          <ul className="mt-4 divide-y divide-zinc-100 dark:divide-zinc-800/80">
+            {trashedGoals.map((g) => (
+              <li
+                key={g.id}
+                className="flex flex-wrap items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: g.lifeArea?.color ?? "#71717a" }}
+                    />
+                    <span className="truncate text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                      {g.title}
+                    </span>
+                  </div>
+                  {g.deletedAt && (
+                    <div className="mt-0.5 text-[11px] text-zinc-400">
+                      Deleted {formatShortDate(g.deletedAt)}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleRestoreTrashedGoal(g)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Restore
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setConfirmState({
+                        type: "permanent-delete-goal",
+                        goal: g,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete Forever
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <ConfirmModal
+        open={Boolean(confirmModalCopy)}
+        title={confirmModalCopy?.title ?? ""}
+        description={confirmModalCopy?.description ?? ""}
+        confirmLabel={confirmModalCopy?.confirmLabel}
+        variant={confirmModalCopy?.variant ?? "default"}
+        loading={confirmLoading}
+        onConfirm={executeConfirmAction}
+        onCancel={() => setConfirmState(null)}
+      />
     </div>
   );
 }

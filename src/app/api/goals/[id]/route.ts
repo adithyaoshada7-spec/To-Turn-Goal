@@ -1,13 +1,15 @@
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { getAppSettings } from "@/lib/settings";
+import { getTodayKeyInTimeZone } from "@/lib/dates";
 import { updateGoalSchema } from "@/lib/validators";
 import { computeGoalMetrics } from "@/lib/strategy";
 import { computeHabitStats } from "@/lib/habits";
 import { handleApiError, jsonError, jsonOk } from "@/lib/api";
 
 async function getEnrichedGoal(id: string) {
-  const goal = await prisma.goal.findUnique({
-    where: { id },
+  const goal = await prisma.goal.findFirst({
+    where: { id, deletedAt: null },
     include: {
       lifeArea: true,
       milestones: {
@@ -37,13 +39,15 @@ async function getEnrichedGoal(id: string) {
 
   if (!goal) return null;
 
-  const today = new Date();
+  const settings = await getAppSettings();
+  const todayKey = getTodayKeyInTimeZone(settings.timezone);
+
   return {
     ...goal,
-    metrics: computeGoalMetrics(goal, today),
+    metrics: computeGoalMetrics(goal, todayKey),
     habits: goal.habits.map((h) => ({
       ...h,
-      stats: computeHabitStats(h.logs, h.frequency, h.targetPerWeek, today),
+      stats: computeHabitStats(h.logs, h.frequency, h.targetPerWeek, todayKey),
     })),
   };
 }
@@ -114,13 +118,23 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   try {
     const { id } = await context.params;
-    await prisma.goal.delete({ where: { id } });
-    return jsonOk({ deleted: true });
+    const permanent = new URL(req.url).searchParams.get("permanent") === "true";
+
+    if (permanent) {
+      await prisma.goal.delete({ where: { id } });
+      return jsonOk({ deleted: true, softDeleted: false, id });
+    }
+
+    await prisma.goal.update({
+      where: { id },
+      data: { deletedAt: new Date() },
+    });
+    return jsonOk({ deleted: true, softDeleted: true, id });
   } catch (error) {
     return handleApiError(error);
   }

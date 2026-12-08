@@ -2,9 +2,10 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { CalendarClock, CheckCircle2, Circle } from "lucide-react";
+import { AlertCircle, CalendarClock, CheckCircle2, Circle, RotateCcw } from "lucide-react";
 import { PacingBadge } from "@/components/PacingBadge";
-import { diffCalendarDays, formatRelativeCountdown, formatShortDate } from "@/lib/dates";
+import { useToast } from "@/components/ToastProvider";
+import { diffCalendarDays, formatRelativeCountdown, formatShortDate, toDateKey } from "@/lib/dates";
 import type { GoalMetrics, LifeAreaDTO } from "@/lib/types";
 
 interface TimelineMilestone {
@@ -27,15 +28,27 @@ interface TimelineGoal {
 }
 
 export default function TimelinePage() {
+  const { toast } = useToast();
   const [goals, setGoals] = useState<TimelineGoal[]>([]);
+  const [todayKey, setTodayKey] = useState<string>(toDateKey());
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadGoals = useCallback(async () => {
+    setLoadError(null);
     try {
-      const res = await fetch("/api/goals?status=ACTIVE", { cache: "no-store" });
-      if (res.ok) {
-        setGoals(await res.json());
+      const [gRes, sRes] = await Promise.all([
+        fetch("/api/goals?status=ACTIVE", { cache: "no-store" }),
+        fetch("/api/settings", { cache: "no-store" }),
+      ]);
+      if (!gRes.ok) throw new Error("Failed");
+      setGoals(await gRes.json());
+      if (sRes.ok) {
+        const s = await sRes.json();
+        if (s.todayKey) setTodayKey(s.todayKey);
       }
+    } catch {
+      setLoadError("Could not load timeline data. Please retry.");
     } finally {
       setLoading(false);
     }
@@ -49,22 +62,48 @@ export default function TimelinePage() {
   }, [loadGoals]);
 
   const toggleMilestone = async (m: TimelineMilestone) => {
-    await fetch(`/api/milestones/${m.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isCompleted: !m.isCompleted }),
-    });
-    loadGoals();
+    const prev = goals;
+    const nextVal = !m.isCompleted;
+
+    // Optimistic update
+    setGoals((list) =>
+      list.map((g) =>
+        g.id === m.goalId
+          ? {
+              ...g,
+              milestones: g.milestones.map((item) =>
+                item.id === m.id ? { ...item, isCompleted: nextVal } : item
+              ),
+            }
+          : g
+      )
+    );
+
+    try {
+      const res = await fetch(`/api/milestones/${m.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isCompleted: nextVal }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      loadGoals();
+    } catch {
+      setGoals(prev);
+      toast({
+        title: "Could not update milestone",
+        description: "Reverted change. Please try again.",
+        variant: "error",
+      });
+    }
   };
 
   // Global window for relative timeline bars
   const { windowStart, windowTotalDays, todayOffsetPct } = useMemo(() => {
     if (goals.length === 0) {
-      return { windowStart: new Date(), windowTotalDays: 90, todayOffsetPct: 0 };
+      return { windowStart: todayKey, windowTotalDays: 90, todayOffsetPct: 0 };
     }
-    const today = new Date();
-    let minMs = today.getTime();
-    let maxMs = today.getTime();
+    let minMs = new Date(`${todayKey}T12:00:00`).getTime();
+    let maxMs = minMs;
     for (const g of goals) {
       minMs = Math.min(minMs, new Date(g.startDate).getTime());
       maxMs = Math.max(maxMs, new Date(g.deadline).getTime());
@@ -72,22 +111,21 @@ export default function TimelinePage() {
     const start = new Date(minMs);
     const end = new Date(maxMs);
     const total = Math.max(7, diffCalendarDays(start, end));
-    const todayDays = Math.min(total, Math.max(0, diffCalendarDays(start, today)));
+    const todayDays = Math.min(total, Math.max(0, diffCalendarDays(start, todayKey)));
     return {
       windowStart: start,
       windowTotalDays: total,
       todayOffsetPct: Math.round((todayDays / total) * 100),
     };
-  }, [goals]);
+  }, [goals, todayKey]);
 
   const groupedMilestones = useMemo(() => {
-    const today = new Date();
     const all = goals.flatMap((g) =>
       g.milestones.map((m) => ({
         ...m,
         goalTitle: g.title,
         areaColor: g.lifeArea?.color ?? "#71717a",
-        daysLeft: diffCalendarDays(today, m.targetDate),
+        daysLeft: diffCalendarDays(todayKey, m.targetDate),
       }))
     );
     all.sort((a, b) => a.daysLeft - b.daysLeft);
@@ -98,7 +136,7 @@ export default function TimelinePage() {
       next30: all.filter((m) => m.daysLeft > 14 && m.daysLeft <= 30),
       later: all.filter((m) => m.daysLeft > 30),
     };
-  }, [goals]);
+  }, [goals, todayKey]);
 
   return (
     <div className="space-y-8">
@@ -110,6 +148,22 @@ export default function TimelinePage() {
           See where today sits across every active goal horizon and upcoming milestone.
         </p>
       </div>
+
+      {loadError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-400">
+          <span className="inline-flex items-center gap-2">
+            <AlertCircle className="h-4 w-4" />
+            {loadError}
+          </span>
+          <button
+            type="button"
+            onClick={loadGoals}
+            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white"
+          >
+            <RotateCcw className="h-3 w-3" /> Retry
+          </button>
+        </div>
+      )}
 
       {loading ? (
         <div className="h-48 animate-pulse rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-[#111113]" />
@@ -129,7 +183,7 @@ export default function TimelinePage() {
                 Active Goal Horizons
               </h2>
               <span className="text-xs text-zinc-400">
-                Vertical line = Today
+                Vertical line = Today ({todayKey})
               </span>
             </div>
 

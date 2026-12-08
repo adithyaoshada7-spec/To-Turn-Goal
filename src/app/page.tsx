@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
+  AlertCircle,
   ArrowRight,
   Calendar,
   CheckCircle2,
@@ -10,12 +11,14 @@ import {
   Clock,
   Flame,
   Plus,
+  RotateCcw,
   Sparkles,
   Target,
 } from "lucide-react";
 import { PacingBadge } from "@/components/PacingBadge";
 import { ProgressPaceBar } from "@/components/ProgressPaceBar";
 import { GoalFormModal } from "@/components/GoalFormModal";
+import { useToast } from "@/components/ToastProvider";
 import { formatRelativeCountdown, formatShortDate } from "@/lib/dates";
 import type { GoalMetrics, HabitStats, LifeAreaDTO } from "@/lib/types";
 
@@ -74,18 +77,22 @@ interface DashboardData {
 }
 
 export default function DashboardPage() {
+  const { toast } = useToast();
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [seedingSample, setSeedingSample] = useState(false);
 
   const loadDashboard = useCallback(async () => {
+    setLoadError(null);
     try {
       const res = await fetch("/api/dashboard", { cache: "no-store" });
-      if (res.ok) {
-        const json = await res.json();
-        setData(json);
-      }
+      if (!res.ok) throw new Error("Failed to load dashboard");
+      const json = await res.json();
+      setData(json);
+    } catch {
+      setLoadError("Could not load dashboard data. Please check your connection.");
     } finally {
       setLoading(false);
     }
@@ -100,33 +107,104 @@ export default function DashboardPage() {
 
   const toggleHabitToday = async (habit: DashboardHabit) => {
     if (!data) return;
-    await fetch(`/api/habits/${habit.id}/log`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        date: data.todayKey,
-        completed: !habit.stats.completedToday,
-      }),
+    const prev = data;
+    const nextCompleted = !habit.stats.completedToday;
+
+    // Optimistic UI update
+    setData({
+      ...data,
+      summary: {
+        ...data.summary,
+        habitsDoneToday: Math.max(
+          0,
+          data.summary.habitsDoneToday + (nextCompleted ? 1 : -1)
+        ),
+      },
+      todayHabits: data.todayHabits.map((h) =>
+        h.id === habit.id
+          ? {
+              ...h,
+              stats: {
+                ...h.stats,
+                completedToday: nextCompleted,
+                currentStreak: Math.max(
+                  0,
+                  h.stats.currentStreak + (nextCompleted ? 1 : -1)
+                ),
+              },
+            }
+          : h
+      ),
     });
-    loadDashboard();
+
+    try {
+      const res = await fetch(`/api/habits/${habit.id}/log`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          date: data.todayKey,
+          completed: nextCompleted,
+        }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      loadDashboard();
+    } catch {
+      setData(prev);
+      toast({
+        title: "Could not update habit",
+        description: "Reverted change. Please try again.",
+        variant: "error",
+      });
+    }
   };
 
   const toggleStep = async (step: FocusStep) => {
-    await fetch(`/api/steps/${step.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ isCompleted: !step.isCompleted }),
+    if (!data) return;
+    const prev = data;
+    const nextCompleted = !step.isCompleted;
+
+    // Optimistic UI update
+    setData({
+      ...data,
+      focusSteps: data.focusSteps.map((s) =>
+        s.id === step.id ? { ...s, isCompleted: nextCompleted } : s
+      ),
     });
-    loadDashboard();
+
+    try {
+      const res = await fetch(`/api/steps/${step.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ isCompleted: nextCompleted }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      loadDashboard();
+    } catch {
+      setData(prev);
+      toast({
+        title: "Could not update action step",
+        description: "Reverted change. Please try again.",
+        variant: "error",
+      });
+    }
   };
 
   const loadSampleGoal = async () => {
     setSeedingSample(true);
     try {
       const res = await fetch("/api/sample", { method: "POST" });
-      if (res.ok) {
-        await loadDashboard();
-      }
+      if (!res.ok) throw new Error("Failed");
+      toast({
+        title: "Example goal loaded",
+        description: "Explore the pacing, milestones, habits, and check-ins.",
+        variant: "success",
+      });
+      await loadDashboard();
+    } catch {
+      toast({
+        title: "Could not create example goal",
+        variant: "error",
+      });
     } finally {
       setSeedingSample(false);
     }
@@ -163,6 +241,22 @@ export default function DashboardPage() {
           New Goal
         </button>
       </div>
+
+      {loadError && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-400">
+          <span className="inline-flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            {loadError}
+          </span>
+          <button
+            type="button"
+            onClick={loadDashboard}
+            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-rose-700"
+          >
+            <RotateCcw className="h-3 w-3" /> Retry
+          </button>
+        </div>
+      )}
 
       {loading ? (
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -383,9 +477,19 @@ export default function DashboardPage() {
                         onClick={() => toggleStep(step)}
                         className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                       >
-                        <Circle className="h-4 w-4 shrink-0 text-zinc-300 hover:text-zinc-500 dark:text-zinc-600" />
+                        {step.isCompleted ? (
+                          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+                        ) : (
+                          <Circle className="h-4 w-4 shrink-0 text-zinc-300 hover:text-zinc-500 dark:text-zinc-600" />
+                        )}
                         <div className="min-w-0">
-                          <div className="truncate text-sm text-zinc-800 dark:text-zinc-200">
+                          <div
+                            className={`truncate text-sm ${
+                              step.isCompleted
+                                ? "text-zinc-400 line-through"
+                                : "text-zinc-800 dark:text-zinc-200"
+                            }`}
+                          >
                             {step.title}
                           </div>
                           <div className="truncate text-[11px] text-zinc-400">

@@ -2,8 +2,9 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Check, CheckSquare, Flame } from "lucide-react";
+import { AlertCircle, Check, CheckSquare, Flame, RotateCcw } from "lucide-react";
 import { ConsistencyHeatmap } from "@/components/ConsistencyHeatmap";
+import { useToast } from "@/components/ToastProvider";
 import { addDaysToKey, toDateKey } from "@/lib/dates";
 import type { HabitStats, LifeAreaDTO } from "@/lib/types";
 
@@ -22,15 +23,26 @@ interface HabitItem {
 }
 
 export default function HabitsHubPage() {
+  const { toast } = useToast();
   const [habits, setHabits] = useState<HabitItem[]>([]);
+  const [todayKey, setTodayKey] = useState<string>(toDateKey());
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadHabits = useCallback(async () => {
+    setLoadError(null);
     try {
       const res = await fetch("/api/habits", { cache: "no-store" });
-      if (res.ok) {
-        setHabits(await res.json());
+      if (!res.ok) throw new Error("Failed");
+      const json = await res.json();
+      if (Array.isArray(json)) {
+        setHabits(json);
+      } else {
+        setHabits(json.habits ?? []);
+        if (json.todayKey) setTodayKey(json.todayKey);
       }
+    } catch {
+      setLoadError("Could not load habits. Please retry.");
     } finally {
       setLoading(false);
     }
@@ -44,7 +56,6 @@ export default function HabitsHubPage() {
   }, [loadHabits]);
 
   const last7Days = useMemo(() => {
-    const todayKey = toDateKey();
     const days: { key: string; label: string; shortNum: string }[] = [];
     for (let i = -6; i <= 0; i++) {
       const key = addDaysToKey(todayKey, i);
@@ -56,7 +67,7 @@ export default function HabitsHubPage() {
       });
     }
     return days;
-  }, []);
+  }, [todayKey]);
 
   const combinedDateCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -71,15 +82,40 @@ export default function HabitsHubPage() {
   }, [habits]);
 
   const toggleDay = async (habit: HabitItem, dateKey: string, currentVal: boolean) => {
-    await fetch(`/api/habits/${habit.id}/log`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        date: dateKey,
-        completed: !currentVal,
-      }),
-    });
-    loadHabits();
+    const prev = habits;
+    const nextVal = !currentVal;
+
+    // Optimistic update
+    setHabits((list) =>
+      list.map((h) => {
+        if (h.id !== habit.id) return h;
+        const withoutDate = h.logs.filter((l) => l.date !== dateKey);
+        return {
+          ...h,
+          logs: [...withoutDate, { id: `opt-${dateKey}`, date: dateKey, completed: nextVal }],
+        };
+      })
+    );
+
+    try {
+      const res = await fetch(`/api/habits/${habit.id}/log`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          date: dateKey,
+          completed: nextVal,
+        }),
+      });
+      if (!res.ok) throw new Error("Failed");
+      loadHabits();
+    } catch {
+      setHabits(prev);
+      toast({
+        title: "Could not update habit log",
+        description: "Reverted change. Please try again.",
+        variant: "error",
+      });
+    }
   };
 
   return (
@@ -92,6 +128,22 @@ export default function HabitsHubPage() {
           Consistent recurring actions power long-term goals. Check off your last 7 days across every active goal.
         </p>
       </div>
+
+      {loadError && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-400">
+          <span className="inline-flex items-center gap-2">
+            <AlertCircle className="h-4 w-4" />
+            {loadError}
+          </span>
+          <button
+            type="button"
+            onClick={loadHabits}
+            className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-medium text-white"
+          >
+            <RotateCcw className="h-3 w-3" /> Retry
+          </button>
+        </div>
+      )}
 
       <ConsistencyHeatmap
         dateCounts={combinedDateCounts}

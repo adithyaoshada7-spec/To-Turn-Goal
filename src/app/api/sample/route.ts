@@ -1,29 +1,27 @@
 import { prisma } from "@/lib/prisma";
 import { ensureDefaultLifeAreas } from "@/lib/defaults";
-import { addDaysToKey, toDateKey } from "@/lib/dates";
+import { getAppSettings } from "@/lib/settings";
+import { addDaysToKey, getTodayKeyInTimeZone, parseDateKey } from "@/lib/dates";
 import { handleApiError, jsonOk } from "@/lib/api";
 
 export async function POST() {
   try {
     await ensureDefaultLifeAreas();
+    const settings = await getAppSettings();
+    const todayKey = getTodayKeyInTimeZone(settings.timezone);
+
     const learningArea = await prisma.lifeArea.findFirst({
       where: { name: "Learning" },
     });
     const fallbackArea = await prisma.lifeArea.findFirst();
     const areaId = learningArea?.id ?? fallbackArea?.id ?? null;
 
-    const today = new Date();
-    const start = new Date(today);
-    start.setDate(start.getDate() - 21);
-    const deadline = new Date(today);
-    deadline.setDate(deadline.getDate() + 69);
+    const today = parseDateKey(todayKey);
+    const start = parseDateKey(addDaysToKey(todayKey, -21));
+    const deadline = parseDateKey(addDaysToKey(todayKey, 69));
 
-    const m1Date = new Date(today);
-    m1Date.setDate(m1Date.getDate() - 5);
-    const m2Date = new Date(today);
-    m2Date.setDate(m2Date.getDate() + 25);
-
-    const todayKey = toDateKey(today);
+    const m1Date = parseDateKey(addDaysToKey(todayKey, -5));
+    const m2Date = parseDateKey(addDaysToKey(todayKey, 25));
 
     const goal = await prisma.goal.create({
       data: {

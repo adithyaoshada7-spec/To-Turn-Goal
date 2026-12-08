@@ -8,9 +8,16 @@ export const DEFAULT_LIFE_AREAS = [
   { name: "Personal", color: "#ec4899", icon: "sparkles", sortOrder: 4 },
 ] as const;
 
+let areasChecked = false;
+
 export async function ensureDefaultLifeAreas() {
+  if (areasChecked) return;
+
   const count = await prisma.lifeArea.count();
-  if (count > 0) return;
+  if (count > 0) {
+    areasChecked = true;
+    return;
+  }
 
   for (const area of DEFAULT_LIFE_AREAS) {
     await prisma.lifeArea.upsert({
@@ -24,4 +31,5 @@ export async function ensureDefaultLifeAreas() {
       },
     });
   }
+  areasChecked = true;
 }

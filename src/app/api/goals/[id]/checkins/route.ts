@@ -1,5 +1,7 @@
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { getAppSettings } from "@/lib/settings";
+import { getTodayKeyInTimeZone } from "@/lib/dates";
 import { createCheckInSchema } from "@/lib/validators";
 import { computeGoalMetrics } from "@/lib/strategy";
 import { handleApiError, jsonError, jsonOk } from "@/lib/api";
@@ -22,7 +24,9 @@ export async function POST(
     const body = await req.json();
     const parsed = createCheckInSchema.parse(body);
 
-    const metrics = computeGoalMetrics(goal);
+    const settings = await getAppSettings();
+    const todayKey = getTodayKeyInTimeZone(settings.timezone);
+    const metrics = computeGoalMetrics(goal, todayKey);
     const snapshot = parsed.progressSnapshot ?? metrics.actualProgress;
 
     const checkIn = await prisma.checkIn.create({

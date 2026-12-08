@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { X } from "lucide-react";
 import { addDaysToKey, formatInputDate, toDateKey } from "@/lib/dates";
+import { useToast } from "@/components/ToastProvider";
 import type { LifeAreaDTO, Priority, ProgressMode } from "@/lib/types";
 
 export interface EditableGoal {
@@ -34,6 +35,7 @@ export function GoalFormModal({
   onSaved,
   initialGoal,
 }: GoalFormModalProps) {
+  const { toast } = useToast();
   const [areas, setAreas] = useState<LifeAreaDTO[]>([]);
   const [lifeAreaId, setLifeAreaId] = useState<string>("");
   const [title, setTitle] = useState("");
@@ -146,6 +148,11 @@ export function GoalFormModal({
         return;
       }
 
+      toast({
+        title: initialGoal ? "Goal updated" : "Goal created",
+        description: data.title,
+        variant: "success",
+      });
       onSaved(data.id);
       onClose();
     } catch {

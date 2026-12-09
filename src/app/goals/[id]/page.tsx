@@ -11,6 +11,7 @@ import {
   Circle,
   Clock,
   Edit3,
+  Filter,
   Flame,
   Flag,
   Loader2,
@@ -18,6 +19,7 @@ import {
   Plus,
   Save,
   Trash2,
+  X,
 } from "lucide-react";
 import { PacingBadge } from "@/components/PacingBadge";
 import { ProgressPaceBar } from "@/components/ProgressPaceBar";
@@ -27,6 +29,7 @@ import { ConfirmModal } from "@/components/ConfirmModal";
 import { useToast } from "@/components/ToastProvider";
 import {
   addDaysToKey,
+  diffCalendarDays,
   formatRelativeCountdown,
   formatShortDate,
   toDateKey,
@@ -178,6 +181,14 @@ export default function GoalWorkspacePage() {
   const [adjustment, setAdjustment] = useState("");
   const [savingCheckIn, setSavingCheckIn] = useState(false);
 
+  // Action Steps filters
+  const [stepStatusFilter, setStepStatusFilter] = useState<"ALL" | "TODO" | "DONE">("ALL");
+  const [stepMilestoneFilter, setStepMilestoneFilter] = useState<string>("ALL");
+  const [stepPriorityFilter, setStepPriorityFilter] = useState<"ALL" | Priority>("ALL");
+  const [stepDueFilter, setStepDueFilter] = useState<
+    "ALL" | "OVERDUE" | "TODAY" | "NEXT_7_DAYS" | "NO_DATE"
+  >("ALL");
+
   const commitGoalState = useCallback(
     (updater: (prev: GoalWorkspaceData) => GoalWorkspaceData, invalidateOthers = true) => {
       setGoal((prev) => {
@@ -254,6 +265,67 @@ export default function GoalWorkspacePage() {
     }
     return counts;
   }, [goal]);
+
+  const stepCounts = useMemo(() => {
+    const all = goal?.steps ?? [];
+    const done = all.filter((s) => s.isCompleted).length;
+    return { total: all.length, todo: all.length - done, done };
+  }, [goal]);
+
+  const filteredSteps = useMemo(() => {
+    if (!goal) return [];
+    return goal.steps.filter((s) => {
+      if (stepStatusFilter === "TODO" && s.isCompleted) return false;
+      if (stepStatusFilter === "DONE" && !s.isCompleted) return false;
+
+      if (stepMilestoneFilter === "NONE" && s.milestoneId) return false;
+      if (
+        stepMilestoneFilter !== "ALL" &&
+        stepMilestoneFilter !== "NONE" &&
+        s.milestoneId !== stepMilestoneFilter
+      ) {
+        return false;
+      }
+
+      if (stepPriorityFilter !== "ALL" && s.priority !== stepPriorityFilter) {
+        return false;
+      }
+
+      if (stepDueFilter !== "ALL") {
+        if (stepDueFilter === "NO_DATE") {
+          if (s.dueDate) return false;
+        } else {
+          if (!s.dueDate) return false;
+          const diff = diffCalendarDays(activeTodayKey, s.dueDate);
+          if (stepDueFilter === "OVERDUE" && (s.isCompleted || diff >= 0)) return false;
+          if (stepDueFilter === "TODAY" && diff !== 0) return false;
+          if (stepDueFilter === "NEXT_7_DAYS" && (diff < 0 || diff > 7)) return false;
+        }
+      }
+
+      return true;
+    });
+  }, [
+    goal,
+    stepStatusFilter,
+    stepMilestoneFilter,
+    stepPriorityFilter,
+    stepDueFilter,
+    activeTodayKey,
+  ]);
+
+  const hasActiveStepFilters =
+    stepStatusFilter !== "ALL" ||
+    stepMilestoneFilter !== "ALL" ||
+    stepPriorityFilter !== "ALL" ||
+    stepDueFilter !== "ALL";
+
+  const resetStepFilters = () => {
+    setStepStatusFilter("ALL");
+    setStepMilestoneFilter("ALL");
+    setStepPriorityFilter("ALL");
+    setStepDueFilter("ALL");
+  };
 
   const updateGoalField = async (
     patch: Record<string, unknown>,
@@ -441,6 +513,10 @@ export default function GoalWorkspacePage() {
   const deleteMilestone = async (id: string) => {
     if (!goal || id.startsWith("temp-")) return;
     const prevSnapshot = goal;
+
+    if (stepMilestoneFilter === id) {
+      setStepMilestoneFilter("ALL");
+    }
 
     commitGoalState((curr) => ({
       ...curr,
@@ -1049,15 +1125,39 @@ export default function GoalWorkspacePage() {
                           </div>
                         </div>
                       </button>
-                      <button
-                        type="button"
-                        disabled={isTemp}
-                        onClick={() => deleteMilestone(m.id)}
-                        className="rounded p-1 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-40"
-                        title="Delete milestone"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
+                      <div className="flex items-center gap-0.5">
+                        <button
+                          type="button"
+                          disabled={isTemp}
+                          onClick={() =>
+                            setStepMilestoneFilter((curr) =>
+                              curr === m.id ? "ALL" : m.id
+                            )
+                          }
+                          aria-label={`Filter steps by ${m.title}`}
+                          title={
+                            stepMilestoneFilter === m.id
+                              ? "Clear milestone filter"
+                              : "Filter steps by this milestone"
+                          }
+                          className={`rounded p-1 transition disabled:opacity-40 ${
+                            stepMilestoneFilter === m.id
+                              ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                              : "text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                          }`}
+                        >
+                          <Filter className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isTemp}
+                          onClick={() => deleteMilestone(m.id)}
+                          className="rounded p-1 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-500 disabled:opacity-40"
+                          title="Delete milestone"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     </li>
                   );
                 })}
@@ -1076,14 +1176,17 @@ export default function GoalWorkspacePage() {
               </p>
             </div>
 
-            <form onSubmit={handleAddStep} className="space-y-2">
+            <form
+              onSubmit={handleAddStep}
+              className="space-y-2.5 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800/80 dark:bg-zinc-900/50"
+            >
               <div className="flex gap-2">
                 <input
                   type="text"
                   value={stepTitle}
                   onChange={(e) => setStepTitle(e.target.value)}
                   placeholder="Add an action step..."
-                  className="flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900"
+                  className="flex-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-zinc-400 dark:border-zinc-800 dark:bg-zinc-900"
                 />
                 <button
                   type="submit"
@@ -1093,43 +1196,172 @@ export default function GoalWorkspacePage() {
                 </button>
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                <select
-                  value={stepMilestoneId}
-                  onChange={(e) => setStepMilestoneId(e.target.value)}
-                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
-                >
-                  <option value="">No milestone</option>
-                  {goal.milestones.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.title}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="date"
-                  value={stepDueDate}
-                  onChange={(e) => setStepDueDate(e.target.value)}
-                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
-                />
-                <select
-                  value={stepPriority}
-                  onChange={(e) => setStepPriority(e.target.value as Priority)}
-                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
-                >
-                  <option value="HIGH">High Priority</option>
-                  <option value="MEDIUM">Medium Priority</option>
-                  <option value="LOW">Low Priority</option>
-                </select>
+                <div>
+                  <label className="mb-1 block text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    Assign milestone
+                  </label>
+                  <select
+                    aria-label="Assign milestone"
+                    value={stepMilestoneId}
+                    onChange={(e) => setStepMilestoneId(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                  >
+                    <option value="">No milestone</option>
+                    {goal.milestones.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    Due date
+                  </label>
+                  <input
+                    aria-label="Step due date"
+                    type="date"
+                    value={stepDueDate}
+                    onChange={(e) => setStepDueDate(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] font-medium uppercase tracking-wider text-zinc-400">
+                    Priority
+                  </label>
+                  <select
+                    aria-label="New step priority"
+                    value={stepPriority}
+                    onChange={(e) => setStepPriority(e.target.value as Priority)}
+                    className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                  >
+                    <option value="HIGH">High Priority</option>
+                    <option value="MEDIUM">Medium Priority</option>
+                    <option value="LOW">Low Priority</option>
+                  </select>
+                </div>
               </div>
             </form>
+
+            {/* Action Steps Filter Bar */}
+            {goal.steps.length > 0 && (
+              <div className="space-y-2 border-y border-zinc-100 py-3 dark:border-zinc-800/80">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-zinc-50 p-0.5 text-[11px] dark:border-zinc-800 dark:bg-zinc-900">
+                    {(
+                      [
+                        { value: "ALL", label: `All (${stepCounts.total})` },
+                        { value: "TODO", label: `To Do (${stepCounts.todo})` },
+                        { value: "DONE", label: `Done (${stepCounts.done})` },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setStepStatusFilter(opt.value)}
+                        className={`rounded-md px-2 py-1 font-medium transition ${
+                          stepStatusFilter === opt.value
+                            ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-800 dark:text-zinc-100"
+                            : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {hasActiveStepFilters && (
+                    <div className="flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <span>
+                        Showing {filteredSteps.length} of {goal.steps.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={resetStepFilters}
+                        className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2 py-0.5 font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        <X className="h-3 w-3" /> Reset filters
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                  <select
+                    aria-label="Filter by milestone"
+                    value={stepMilestoneFilter}
+                    onChange={(e) => setStepMilestoneFilter(e.target.value)}
+                    className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                  >
+                    <option value="ALL">Filter: All Milestones</option>
+                    <option value="NONE">Filter: No Milestone</option>
+                    {goal.milestones.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.title}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="Filter by priority"
+                    value={stepPriorityFilter}
+                    onChange={(e) =>
+                      setStepPriorityFilter(e.target.value as "ALL" | Priority)
+                    }
+                    className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                  >
+                    <option value="ALL">Filter: All Priorities</option>
+                    <option value="HIGH">High Priority</option>
+                    <option value="MEDIUM">Medium Priority</option>
+                    <option value="LOW">Low Priority</option>
+                  </select>
+
+                  <select
+                    aria-label="Filter by due date"
+                    value={stepDueFilter}
+                    onChange={(e) =>
+                      setStepDueFilter(
+                        e.target.value as
+                          | "ALL"
+                          | "OVERDUE"
+                          | "TODAY"
+                          | "NEXT_7_DAYS"
+                          | "NO_DATE"
+                      )
+                    }
+                    className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-800 dark:bg-zinc-900"
+                  >
+                    <option value="ALL">Filter: Any Due Date</option>
+                    <option value="OVERDUE">Overdue</option>
+                    <option value="TODAY">Due Today</option>
+                    <option value="NEXT_7_DAYS">Next 7 Days</option>
+                    <option value="NO_DATE">No Due Date</option>
+                  </select>
+                </div>
+              </div>
+            )}
 
             {goal.steps.length === 0 ? (
               <p className="py-4 text-xs text-zinc-400">
                 No action steps yet. Add your next concrete step above.
               </p>
+            ) : filteredSteps.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-zinc-200 py-6 text-center dark:border-zinc-800">
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  No action steps match these filters.
+                </p>
+                <button
+                  type="button"
+                  onClick={resetStepFilters}
+                  className="mt-2 inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  Reset filters
+                </button>
+              </div>
             ) : (
               <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                {goal.steps.map((step) => {
+                {filteredSteps.map((step) => {
                   const isTemp = step.id.startsWith("temp-");
                   return (
                     <li
@@ -1166,11 +1398,21 @@ export default function GoalWorkspacePage() {
                             {step.dueDate && (
                               <span>Due {formatShortDate(step.dueDate)}</span>
                             )}
-                            {step.priority === "HIGH" && (
-                              <span className="font-medium text-amber-600 dark:text-amber-400">
-                                High
-                              </span>
-                            )}
+                            <span
+                              className={
+                                step.priority === "HIGH"
+                                  ? "font-medium text-amber-600 dark:text-amber-400"
+                                  : step.priority === "MEDIUM"
+                                  ? "text-zinc-500 dark:text-zinc-400"
+                                  : "text-zinc-400 dark:text-zinc-500"
+                              }
+                            >
+                              {step.priority === "HIGH"
+                                ? "High"
+                                : step.priority === "MEDIUM"
+                                ? "Medium"
+                                : "Low"}
+                            </span>
                           </div>
                         </div>
                       </button>
